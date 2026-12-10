@@ -53,6 +53,7 @@ pub struct VoiceMatcher {
     exact_by_digest: HashMap<String, BTreeSet<String>>,
     exact_by_digest_length: HashMap<IndexKey, BTreeSet<String>>,
     deletion_by_result: HashMap<IndexKey, BTreeSet<String>>,
+    max_signature_len: usize,
 }
 
 impl VoiceMatcher {
@@ -60,9 +61,11 @@ impl VoiceMatcher {
         let mut exact_by_digest: HashMap<String, BTreeSet<String>> = HashMap::new();
         let mut exact_by_digest_length: HashMap<IndexKey, BTreeSet<String>> = HashMap::new();
         let mut deletion_by_result: HashMap<IndexKey, BTreeSet<String>> = HashMap::new();
+        let mut max_signature_len = 0usize;
 
         for entry in entries {
             for sig in &entry.signatures {
+                max_signature_len = max_signature_len.max(sig.length);
                 exact_by_digest
                     .entry(sig.digest.clone())
                     .or_default()
@@ -92,6 +95,7 @@ impl VoiceMatcher {
             exact_by_digest,
             exact_by_digest_length,
             deletion_by_result,
+            max_signature_len,
         }
     }
 
@@ -106,50 +110,104 @@ impl VoiceMatcher {
         }
     }
 
-    /// Fuzzy-only lookup via 1-scalar deletion hashes for candidates of at
-    /// least 8 normalized scalars (covers one extra, one missing, one
-    /// substituted scalar, or one deletion + one insertion of equal length).
+    /// Tier-1 fuzzy lookup via 1-scalar deletion hashes:
+    /// - For length == 7: checks only missing-1-scalar against length-8 references.
+    /// - For length >= 8: covers one extra, one missing, one substituted scalar,
+    ///   or one deletion + one insertion of equal length.
     pub fn fuzzy_resolution(&self, normalized: &str) -> MatchResolution {
         if normalized.is_empty() {
             return MatchResolution::None;
         }
         let chars: Vec<char> = normalized.chars().collect();
         let length = chars.len();
-        if length < 8 {
+        if length < 7 || length > self.max_signature_len + 1 {
             return MatchResolution::None;
         }
 
         let full_digest = text_normalizer::digest_normalized(normalized);
-        let mut candidate_deletions = HashSet::with_capacity(length);
-        let mut buf = String::with_capacity(normalized.len());
-        for skip in 0..length {
-            buf.clear();
-            for (idx, &ch) in chars.iter().enumerate() {
-                if idx != skip {
-                    buf.push(ch);
-                }
-            }
-            candidate_deletions.insert(text_normalizer::digest_normalized(&buf));
-        }
-
         let mut identities = BTreeSet::new();
-        for deletion_digest in candidate_deletions {
-            let key = IndexKey {
-                digest: deletion_digest,
-                length: length - 1,
-            };
-            if let Some(ids) = self.exact_by_digest_length.get(&key) {
-                identities.extend(ids.iter().cloned());
-            }
-            if let Some(ids) = self.deletion_by_result.get(&key) {
-                identities.extend(ids.iter().cloned());
-            }
-        }
+
+        // Candidate is missing one scalar: a longer reference (len >= 8) loses one scalar
+        // and becomes the candidate full text.
         if let Some(ids) = self.deletion_by_result.get(&IndexKey {
             digest: full_digest,
             length,
         }) {
             identities.extend(ids.iter().cloned());
+        }
+
+        if length >= 8 {
+            let mut candidate_deletions = HashSet::with_capacity(length);
+            let mut buf = String::with_capacity(normalized.len());
+            for skip in 0..length {
+                buf.clear();
+                for (idx, &ch) in chars.iter().enumerate() {
+                    if idx != skip {
+                        buf.push(ch);
+                    }
+                }
+                candidate_deletions.insert(text_normalizer::digest_normalized(&buf));
+            }
+
+            for deletion_digest in candidate_deletions {
+                let key = IndexKey {
+                    digest: deletion_digest,
+                    length: length - 1,
+                };
+                if let Some(ids) = self.exact_by_digest_length.get(&key) {
+                    identities.extend(ids.iter().cloned());
+                }
+                if let Some(ids) = self.deletion_by_result.get(&key) {
+                    identities.extend(ids.iter().cloned());
+                }
+            }
+        }
+
+        resolution_for(&identities)
+    }
+
+    /// Tier-2 fuzzy lookup for long OCR candidates (length >= 14):
+    /// deletes two scalars from the candidate to recover from 2 extra noise
+    /// characters (matching exact ref) or 1 extra + 1 substituted character
+    /// (matching ref 1-deletion). Still requires a unique identity.
+    pub fn fuzzy_resolution_tier2(&self, normalized: &str) -> MatchResolution {
+        if normalized.is_empty() {
+            return MatchResolution::None;
+        }
+        let chars: Vec<char> = normalized.chars().collect();
+        let length = chars.len();
+        if length < 14 || length > self.max_signature_len + 2 {
+            return MatchResolution::None;
+        }
+
+        let target_len = length - 2;
+        let mut seen = HashSet::with_capacity(length * (length - 1) / 2);
+        let mut identities = BTreeSet::new();
+        let mut buf = String::with_capacity(normalized.len());
+
+        for skip_a in 0..length {
+            for skip_b in (skip_a + 1)..length {
+                buf.clear();
+                for (idx, &ch) in chars.iter().enumerate() {
+                    if idx != skip_a && idx != skip_b {
+                        buf.push(ch);
+                    }
+                }
+                let digest = text_normalizer::digest_normalized(&buf);
+                if !seen.insert(digest.clone()) {
+                    continue;
+                }
+                let key = IndexKey {
+                    digest,
+                    length: target_len,
+                };
+                if let Some(ids) = self.exact_by_digest_length.get(&key) {
+                    identities.extend(ids.iter().cloned());
+                }
+                if let Some(ids) = self.deletion_by_result.get(&key) {
+                    identities.extend(ids.iter().cloned());
+                }
+            }
         }
 
         resolution_for(&identities)

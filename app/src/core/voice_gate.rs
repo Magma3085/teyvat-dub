@@ -12,12 +12,19 @@ pub enum VoiceGateAction {
 /// - A stable different line interrupts current playback.
 /// - Three consecutive misses stop and reset; single-frame unconfirmed noise
 ///   never resets the miss counter for a disappearing held line.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct VoiceGate {
     held_entry_id: Option<String>,
     candidate_entry_id: Option<String>,
     candidate_frames: usize,
     missed_frames: usize,
+    miss_limit: usize,
+}
+
+impl Default for VoiceGate {
+    fn default() -> Self {
+        Self::with_miss_limit(Self::MISS_LIMIT)
+    }
 }
 
 impl VoiceGate {
@@ -28,10 +35,21 @@ impl VoiceGate {
         Self::default()
     }
 
+    pub fn with_miss_limit(miss_limit: usize) -> Self {
+        Self {
+            held_entry_id: None,
+            candidate_entry_id: None,
+            candidate_frames: 0,
+            missed_frames: 0,
+            miss_limit: miss_limit.max(1),
+        }
+    }
+
     pub fn held_entry_id(&self) -> Option<&str> {
         self.held_entry_id.as_deref()
     }
 
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.held_entry_id = None;
         self.candidate_entry_id = None;
@@ -40,6 +58,15 @@ impl VoiceGate {
     }
 
     pub fn consume(&mut self, entry_id: Option<&str>) -> VoiceGateAction {
+        self.consume_with_confirm(entry_id, Self::REQUIRED_FRAMES)
+    }
+
+    pub fn consume_with_confirm(
+        &mut self,
+        entry_id: Option<&str>,
+        required_frames: usize,
+    ) -> VoiceGateAction {
+        let required = required_frames.max(1);
         if let Some(id) = entry_id {
             if self.held_entry_id.as_deref() == Some(id) {
                 self.missed_frames = 0;
@@ -55,7 +82,7 @@ impl VoiceGate {
                 self.candidate_frames = 1;
             }
 
-            if self.candidate_frames >= Self::REQUIRED_FRAMES {
+            if self.candidate_frames >= required {
                 let had_held = self.held_entry_id.is_some();
                 self.held_entry_id = Some(id.to_string());
                 self.candidate_entry_id = None;
@@ -70,7 +97,7 @@ impl VoiceGate {
 
             if self.held_entry_id.is_some() {
                 self.missed_frames += 1;
-                if self.missed_frames >= Self::MISS_LIMIT {
+                if self.missed_frames >= self.miss_limit {
                     self.held_entry_id = None;
                     self.missed_frames = 0;
                     return VoiceGateAction::StoppedAfterMisses;
@@ -88,7 +115,7 @@ impl VoiceGate {
         }
 
         self.missed_frames += 1;
-        if self.missed_frames >= Self::MISS_LIMIT {
+        if self.missed_frames >= self.miss_limit {
             self.held_entry_id = None;
             self.missed_frames = 0;
             return VoiceGateAction::StoppedAfterMisses;

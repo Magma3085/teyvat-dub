@@ -23,49 +23,18 @@ pub fn candidates_from_lines(lines: &[String]) -> Vec<SubtitleCandidate> {
     }
 
     let mut raw_candidates = Vec::new();
-    raw_candidates.push(cleaned.join("\n"));
+    collect_line_variants(&cleaned, &mut raw_candidates);
 
-    if let Some(&first) = cleaned.first() {
-        if let Some(delim_idx) = first.find(SPEAKER_DELIMITERS) {
-            let prefix = first[..delim_idx].trim();
-            let delim_char = first[delim_idx..].chars().next().unwrap();
-            let body = first[delim_idx + delim_char.len_utf8()..].trim();
-            let prefix_scalars = text_normalizer::scalar_count(prefix);
-            let prefix_looks_like_speaker =
-                !prefix.is_empty() && prefix_scalars <= 24 && !contains_sentence_terminator(prefix);
-            if prefix_looks_like_speaker {
-                let mut stripped_body = body;
-                if let Some(rep_idx) = stripped_body.find(SPEAKER_DELIMITERS) {
-                    let rep_prefix = stripped_body[..rep_idx].trim();
-                    if rep_prefix == prefix {
-                        let rep_char = stripped_body[rep_idx..].chars().next().unwrap();
-                        stripped_body = stripped_body[rep_idx + rep_char.len_utf8()..].trim();
-                    }
-                }
-                let mut pieces: Vec<&str> = Vec::new();
-                if !stripped_body.is_empty() {
-                    pieces.push(stripped_body);
-                }
-                pieces.extend_from_slice(&cleaned[1..]);
-                if !pieces.is_empty() {
-                    raw_candidates.push(pieces.join("\n"));
-                }
-            }
-        }
-    }
-
+    // Genshin displays a small diamond continue prompt below dialogue text
+    // that OCR frequently reads as an isolated trailing line like "0", "O", or "v".
+    // Also tolerate an isolated 1-2 char UI artifact line at the bottom.
     if cleaned.len() >= 2 {
-        let first = cleaned[0];
-        let first_normalized = text_normalizer::normalize(first);
-        let rest = cleaned[1..].join("\n");
-        let rest_normalized = text_normalizer::normalize(&rest);
-        let first_scalars = text_normalizer::scalar_count(&first_normalized);
-        let separate_speaker = !first_normalized.is_empty()
-            && first_scalars <= 16
-            && !rest_normalized.is_empty()
-            && !contains_sentence_terminator(first);
-        if separate_speaker {
-            raw_candidates.push(rest);
+        let last = cleaned[cleaned.len() - 1];
+        let last_norm = text_normalizer::normalize(last);
+        let last_scalars = text_normalizer::scalar_count(&last_norm);
+        if last_scalars <= 2 && !contains_sentence_terminator(last) {
+            let without_last = &cleaned[..cleaned.len() - 1];
+            collect_line_variants(without_last, &mut raw_candidates);
         }
     }
 
@@ -93,6 +62,57 @@ pub fn candidates_from_lines(lines: &[String]) -> Vec<SubtitleCandidate> {
     result
 }
 
+fn collect_line_variants(lines: &[&str], out: &mut Vec<String>) {
+    if lines.is_empty() {
+        return;
+    }
+    out.push(lines.join("\n"));
+
+    if let Some(&first) = lines.first() {
+        if let Some(delim_idx) = first.find(SPEAKER_DELIMITERS) {
+            let prefix = first[..delim_idx].trim();
+            let delim_char = first[delim_idx..].chars().next().unwrap();
+            let body = first[delim_idx + delim_char.len_utf8()..].trim();
+            let prefix_scalars = text_normalizer::scalar_count(prefix);
+            let prefix_looks_like_speaker =
+                !prefix.is_empty() && prefix_scalars <= 24 && !contains_sentence_terminator(prefix);
+            if prefix_looks_like_speaker {
+                let mut stripped_body = body;
+                if let Some(rep_idx) = stripped_body.find(SPEAKER_DELIMITERS) {
+                    let rep_prefix = stripped_body[..rep_idx].trim();
+                    if rep_prefix == prefix {
+                        let rep_char = stripped_body[rep_idx..].chars().next().unwrap();
+                        stripped_body = stripped_body[rep_idx + rep_char.len_utf8()..].trim();
+                    }
+                }
+                let mut pieces: Vec<&str> = Vec::new();
+                if !stripped_body.is_empty() {
+                    pieces.push(stripped_body);
+                }
+                pieces.extend_from_slice(&lines[1..]);
+                if !pieces.is_empty() {
+                    out.push(pieces.join("\n"));
+                }
+            }
+        }
+    }
+
+    if lines.len() >= 2 {
+        let first = lines[0];
+        let first_normalized = text_normalizer::normalize(first);
+        let rest = lines[1..].join("\n");
+        let rest_normalized = text_normalizer::normalize(&rest);
+        let first_scalars = text_normalizer::scalar_count(&first_normalized);
+        let separate_speaker = !first_normalized.is_empty()
+            && first_scalars <= 16
+            && !rest_normalized.is_empty()
+            && !contains_sentence_terminator(first);
+        if separate_speaker {
+            out.push(rest);
+        }
+    }
+}
+
 fn contains_sentence_terminator(text: &str) -> bool {
     text.contains(SENTENCE_TERMINATORS)
 }
@@ -109,6 +129,21 @@ pub struct SubtitleMatch {
     #[allow(dead_code)]
     pub matched_text: String,
     pub kind: SubtitleMatchKind,
+    /// Normalized scalar length of the winning candidate.
+    pub normalized_length: usize,
+}
+
+impl SubtitleMatch {
+    /// Clean exact matches on >= 6 scalars have negligible false-positive risk
+    /// and can trigger playback on the very first frame instead of waiting a
+    /// full extra poll cycle.
+    pub fn required_confirm_frames(&self) -> usize {
+        if self.kind == SubtitleMatchKind::Exact && self.normalized_length >= 6 {
+            1
+        } else {
+            2
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -124,81 +159,81 @@ pub fn resolve_subtitle(lines: &[String], pack: &VoicePack) -> SubtitleResolutio
         return SubtitleResolution::NoMatch;
     }
 
-    let mut exact_identities = BTreeSet::new();
-    let mut exact_text_by_id: HashMap<String, String> = HashMap::new();
-    for candidate in &candidates {
-        match pack.matcher.exact_resolution(&candidate.normalized) {
-            MatchResolution::Unique(id) => {
-                exact_text_by_id
-                    .entry(id.clone())
-                    .or_insert_with(|| candidate.text.clone());
-                exact_identities.insert(id);
-            }
-            MatchResolution::Ambiguous(ids) => {
-                for id in ids {
-                    exact_text_by_id
-                        .entry(id.clone())
-                        .or_insert_with(|| candidate.text.clone());
-                    exact_identities.insert(id);
-                }
-            }
-            MatchResolution::None => {}
-        }
+    // Tier 0: Exact digest match
+    if let Some(res) = evaluate_tier(&candidates, pack, SubtitleMatchKind::Exact, |c| {
+        pack.matcher.exact_resolution(&c.normalized)
+    }) {
+        return res;
     }
 
-    if exact_identities.len() == 1 {
-        let id = exact_identities.iter().next().unwrap();
-        if let Some(entry) = pack.entry(id) {
-            return SubtitleResolution::Matched(SubtitleMatch {
-                entry_id: entry.id.clone(),
-                matched_text: exact_text_by_id
-                    .remove(id)
-                    .unwrap_or_else(|| candidates[0].text.clone()),
-                kind: SubtitleMatchKind::Exact,
-            });
-        }
-    }
-    if exact_identities.len() > 1 {
-        return SubtitleResolution::Ambiguous(exact_identities);
+    // Tier 1: 1-diff fuzzy match
+    if let Some(res) = evaluate_tier(&candidates, pack, SubtitleMatchKind::Fuzzy, |c| {
+        pack.matcher.fuzzy_resolution(&c.normalized)
+    }) {
+        return res;
     }
 
-    let mut fuzzy_identities = BTreeSet::new();
-    let mut fuzzy_text_by_id: HashMap<String, String> = HashMap::new();
-    for candidate in &candidates {
-        match pack.matcher.fuzzy_resolution(&candidate.normalized) {
-            MatchResolution::Unique(id) => {
-                fuzzy_text_by_id
-                    .entry(id.clone())
-                    .or_insert_with(|| candidate.text.clone());
-                fuzzy_identities.insert(id);
-            }
-            MatchResolution::Ambiguous(ids) => {
-                for id in ids {
-                    fuzzy_text_by_id
-                        .entry(id.clone())
-                        .or_insert_with(|| candidate.text.clone());
-                    fuzzy_identities.insert(id);
-                }
-            }
-            MatchResolution::None => {}
-        }
-    }
-
-    if fuzzy_identities.len() == 1 {
-        let id = fuzzy_identities.iter().next().unwrap();
-        if let Some(entry) = pack.entry(id) {
-            return SubtitleResolution::Matched(SubtitleMatch {
-                entry_id: entry.id.clone(),
-                matched_text: fuzzy_text_by_id
-                    .remove(id)
-                    .unwrap_or_else(|| candidates[0].text.clone()),
-                kind: SubtitleMatchKind::Fuzzy,
-            });
-        }
-    }
-    if fuzzy_identities.len() > 1 {
-        return SubtitleResolution::Ambiguous(fuzzy_identities);
+    // Tier 2: 2-diff fuzzy match for long candidates (>= 14 scalars)
+    if let Some(res) = evaluate_tier(&candidates, pack, SubtitleMatchKind::Fuzzy, |c| {
+        pack.matcher.fuzzy_resolution_tier2(&c.normalized)
+    }) {
+        return res;
     }
 
     SubtitleResolution::NoMatch
+}
+
+fn evaluate_tier(
+    candidates: &[SubtitleCandidate],
+    pack: &VoicePack,
+    kind: SubtitleMatchKind,
+    mut lookup: impl FnMut(&SubtitleCandidate) -> MatchResolution,
+) -> Option<SubtitleResolution> {
+    let mut identities = BTreeSet::new();
+    let mut meta_by_id: HashMap<String, (String, usize)> = HashMap::new();
+
+    for candidate in candidates {
+        let len = text_normalizer::scalar_count(&candidate.normalized);
+        match lookup(candidate) {
+            MatchResolution::Unique(id) => {
+                meta_by_id
+                    .entry(id.clone())
+                    .or_insert_with(|| (candidate.text.clone(), len));
+                identities.insert(id);
+            }
+            MatchResolution::Ambiguous(ids) => {
+                for id in ids {
+                    meta_by_id
+                        .entry(id.clone())
+                        .or_insert_with(|| (candidate.text.clone(), len));
+                    identities.insert(id);
+                }
+            }
+            MatchResolution::None => {}
+        }
+    }
+
+    if identities.len() == 1 {
+        let id = identities.iter().next().unwrap();
+        if let Some(entry) = pack.entry(id) {
+            let (matched_text, normalized_length) = meta_by_id
+                .remove(id)
+                .unwrap_or_else(|| {
+                    (
+                        candidates[0].text.clone(),
+                        text_normalizer::scalar_count(&candidates[0].normalized),
+                    )
+                });
+            return Some(SubtitleResolution::Matched(SubtitleMatch {
+                entry_id: entry.id.clone(),
+                matched_text,
+                kind,
+                normalized_length,
+            }));
+        }
+    }
+    if identities.len() > 1 {
+        return Some(SubtitleResolution::Ambiguous(identities));
+    }
+    None
 }

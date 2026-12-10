@@ -331,6 +331,74 @@ fn test_matching(ctx: &mut TestContext, workspace: &Path) {
         SubtitleResolution::NoMatch,
         "少于 8 个 scalar 的候选不做容错",
     );
+
+    if let Ok(ext_pack) = make_fixture(
+        "matching-extended",
+        workspace,
+        &[
+            ("len8", "八个字符测试用例"),
+            (
+                "longline",
+                "哼哼，据说是一位带着兜帽又一头白发的神秘女士…难道不是萨杜诺娃请来刺杀阿尔维斯大公的刺客吗。",
+            ),
+        ],
+    ) {
+        let id8 = text_normalizer::digest("len8");
+        let miss_from_8 =
+            subtitle_extractor::resolve_subtitle(&["八个字符测试用".to_string()], &ext_pack);
+        ctx.expect(
+            matches(&miss_from_8, &id8, SubtitleMatchKind::Fuzzy),
+            "8 字参考句缺 1 字（7 字候选）可容错匹配",
+        );
+
+        let id_long = text_normalizer::digest("longline");
+        let tail_icon_and_extra = subtitle_extractor::resolve_subtitle(
+            &[
+                "/".to_string(),
+                "哼哼，一据说是一位带着兜帽又一头白发的神秘女士，“难道不是萨杜诺娃请来刺杀阿尔维斯大".to_string(),
+                "公的刺客吗。".to_string(),
+                "0".to_string(),
+            ],
+            &ext_pack,
+        );
+        ctx.expect(
+            matches(&tail_icon_and_extra, &id_long, SubtitleMatchKind::Fuzzy),
+            "尾行菱形误认 0 + 中间多字一可成功匹配",
+        );
+
+        let two_extras_single_line = subtitle_extractor::resolve_subtitle(
+            &["哼哼，一据说是一位带着兜帽又一头白发的神秘女士难道不是萨杜诺娃请来刺杀阿尔维斯大公的刺客吗0".to_string()],
+            &ext_pack,
+        );
+        ctx.expect(
+            matches(&two_extras_single_line, &id_long, SubtitleMatchKind::Fuzzy),
+            "长句单行内 2 处多字通过 2-diff 容错匹配",
+        );
+
+        let extra_and_sub = subtitle_extractor::resolve_subtitle(
+            &["哼哼，一据说是一位带着兜帽又一头白发的神秘女土难道不是萨杜诺娃请来刺杀阿尔维斯大公的刺客吗".to_string()],
+            &ext_pack,
+        );
+        ctx.expect(
+            matches(&extra_and_sub, &id_long, SubtitleMatchKind::Fuzzy),
+            "长句 1 多字 + 1 错字通过 2-diff 容错匹配",
+        );
+
+        let speaker_and_tail = subtitle_extractor::resolve_subtitle(
+            &[
+                "科什金".to_string(),
+                "哼哼，据说是一位带着兜帽又一头白发的神秘女士…难道不是萨杜诺娃请来刺杀阿尔维斯大公的刺客吗。".to_string(),
+                "0".to_string(),
+            ],
+            &ext_pack,
+        );
+        ctx.expect(
+            matches(&speaker_and_tail, &id_long, SubtitleMatchKind::Exact),
+            "同时剥离首行说话人与末行图标后精确匹配",
+        );
+    } else {
+        ctx.fail("扩展容错测试准备失败");
+    }
 }
 
 fn test_ambiguity(ctx: &mut TestContext, workspace: &Path) {
@@ -573,6 +641,18 @@ fn test_voice_gate(ctx: &mut TestContext) {
         gate.consume(Some("X")),
         VoiceGateAction::Started("X".to_string()),
         "若新句随后连续第 2 帧确认则正常启动",
+    );
+
+    let mut instant_gate = VoiceGate::with_miss_limit(6);
+    ctx.equal(
+        instant_gate.consume_with_confirm(Some("EXACT_LONG"), 1),
+        VoiceGateAction::Started("EXACT_LONG".to_string()),
+        "精确长句支持 1 帧直接秒播",
+    );
+    ctx.equal(
+        instant_gate.consume_with_confirm(Some("EXACT_LONG"), 1),
+        VoiceGateAction::None,
+        "秒播后同句保持不重复播放",
     );
 }
 

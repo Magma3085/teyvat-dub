@@ -14,7 +14,8 @@ use crate::core::subtitle_extractor::{self, SubtitleMatchKind, SubtitleResolutio
 use crate::core::voice_gate::{VoiceGate, VoiceGateAction};
 use crate::platform::{self, CapturedImage, ShareableWindow};
 
-const CAPTURE_INTERVAL: Duration = Duration::from_millis(350);
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(150);
+const RUNTIME_MISS_LIMIT: usize = 6; // ~900 ms at 150 ms interval
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusKind {
@@ -399,7 +400,7 @@ impl WorkshopApp {
         let mut s = self.shared.lock().unwrap();
         s.selection = new_selection;
         if new_selection.is_some() {
-            s.status_text = "字幕区域已更新。点击“开始播放”后按 350 ms 周期识别。".to_string();
+            s.status_text = "字幕区域已更新。点击“开始播放”后开始实时识别。".to_string();
         } else {
             s.status_text = "已清除字幕框选。".to_string();
         }
@@ -445,7 +446,7 @@ impl WorkshopApp {
             s.last_matched_file.clear();
             s.last_ocr_text.clear();
             s.status_text =
-                "正在运行：每 350 ms 截取字幕区域，连续 2 帧确认后播放本地 MP3。".to_string();
+                "正在运行：每 150 ms 识别字幕，精确命中秒播，容错命中 2 帧确认。".to_string();
             s.status_kind = StatusKind::Working;
             (pack, win_id, sel)
         };
@@ -523,7 +524,7 @@ fn run_capture_loop(
     stop_flag: Arc<AtomicBool>,
     ctx: egui::Context,
 ) {
-    let mut gate = VoiceGate::new();
+    let mut gate = VoiceGate::with_miss_limit(RUNTIME_MISS_LIMIT);
     let mut audio = VoiceAudioPlayer::new();
 
     let is_active = || !stop_flag.load(Ordering::SeqCst) && run_gen.load(Ordering::SeqCst) == token;
@@ -677,41 +678,94 @@ fn run_capture_loop(
             }
         };
 
-        match resolution {
+        let update_ui = |s: &mut SharedState,
+                         ocr: Option<&str>,
+                         status: &str,
+                         kind: StatusKind,
+                         matched_file: Option<Option<&str>>|
+         -> bool {
+            let mut changed = false;
+            if let Some(text) = ocr {
+                if s.last_ocr_text != text {
+                    s.last_ocr_text.clear();
+                    s.last_ocr_text.push_str(text);
+                    changed = true;
+                }
+            }
+            if s.status_text != status {
+                s.status_text.clear();
+                s.status_text.push_str(status);
+                changed = true;
+            }
+            if s.status_kind != kind {
+                s.status_kind = kind;
+                changed = true;
+            }
+            if let Some(file_opt) = matched_file {
+                match file_opt {
+                    Some(f) if s.last_matched_file != f => {
+                        s.last_matched_file.clear();
+                        s.last_matched_file.push_str(f);
+                        changed = true;
+                    }
+                    None if !s.last_matched_file.is_empty() => {
+                        s.last_matched_file.clear();
+                        changed = true;
+                    }
+                    _ => {}
+                }
+            }
+            changed
+        };
+
+        let ui_changed = match resolution {
             SubtitleResolution::Ambiguous(_) => {
                 let action = gate.consume(None);
                 let mut s = shared.lock().unwrap();
-                s.last_ocr_text = ocr_preview;
                 if action == VoiceGateAction::StoppedAfterMisses {
                     audio.stop();
-                    s.last_matched_file.clear();
-                    s.status_text =
-                        "字幕连续 3 帧缺失，已停止并重置；同一句再次稳定出现时会重新播放。"
-                            .to_string();
-                    s.status_kind = StatusKind::Working;
+                    update_ui(
+                        &mut s,
+                        Some(&ocr_preview),
+                        "字幕已消失，已停止并重置；同一句再次出现时会重新播放。",
+                        StatusKind::Working,
+                        Some(None),
+                    )
                 } else {
-                    s.status_text = "识别到多个冲突候选，不猜测、不切换。".to_string();
-                    s.status_kind = StatusKind::Warning;
+                    update_ui(
+                        &mut s,
+                        Some(&ocr_preview),
+                        "识别到多个冲突候选，不猜测、不切换。",
+                        StatusKind::Warning,
+                        None,
+                    )
                 }
             }
             SubtitleResolution::NoMatch => {
                 let action = gate.consume(None);
                 let mut s = shared.lock().unwrap();
-                s.last_ocr_text = ocr_preview;
                 if action == VoiceGateAction::StoppedAfterMisses {
                     audio.stop();
-                    s.last_matched_file.clear();
-                    s.status_text =
-                        "字幕连续 3 帧缺失，已停止并重置；同一句再次稳定出现时会重新播放。"
-                            .to_string();
-                    s.status_kind = StatusKind::Working;
+                    update_ui(
+                        &mut s,
+                        Some(&ocr_preview),
+                        "字幕已消失，已停止并重置；同一句再次出现时会重新播放。",
+                        StatusKind::Working,
+                        Some(None),
+                    )
                 } else {
-                    s.status_text = if !has_text {
-                        "字幕框选内暂无文字。".to_string()
+                    let msg = if !has_text {
+                        "字幕框选内暂无文字。"
                     } else {
-                        "未匹配到本地语音。".to_string()
+                        "未匹配到本地语音。"
                     };
-                    s.status_kind = StatusKind::Working;
+                    update_ui(
+                        &mut s,
+                        Some(&ocr_preview),
+                        msg,
+                        StatusKind::Working,
+                        None,
+                    )
                 }
             }
             SubtitleResolution::Matched(matched) => {
@@ -720,15 +774,22 @@ fn run_capture_loop(
                     if action == VoiceGateAction::StoppedAfterMisses {
                         audio.stop();
                         let mut s = shared.lock().unwrap();
-                        s.last_ocr_text = ocr_preview;
-                        s.last_matched_file.clear();
+                        if update_ui(
+                            &mut s,
+                            Some(&ocr_preview),
+                            "字幕已消失，已停止并重置；同一句再次出现时会重新播放。",
+                            StatusKind::Working,
+                            Some(None),
+                        ) {
+                            ctx.request_repaint();
+                        }
                     }
-                    ctx.request_repaint();
                     sleep_remainder(tick_start, &is_active);
                     continue;
                 };
 
-                let action = gate.consume(Some(&matched.entry_id));
+                let required_frames = matched.required_confirm_frames();
+                let action = gate.consume_with_confirm(Some(&matched.entry_id), required_frames);
                 match action {
                     VoiceGateAction::Started(_) | VoiceGateAction::Interrupted(_) => {
                         if let Err(err) = audio.play(&entry.path, &entry.file) {
@@ -737,41 +798,57 @@ fn run_capture_loop(
                         }
                         let kind = match matched.kind {
                             SubtitleMatchKind::Exact => "精确匹配",
-                            SubtitleMatchKind::Fuzzy => "容错匹配（1 处差异）",
+                            SubtitleMatchKind::Fuzzy => "容错匹配",
                         };
+                        let msg = format!("{kind}，正在播放：{}", entry.file);
                         let mut s = shared.lock().unwrap();
-                        s.last_ocr_text = ocr_preview;
-                        s.last_matched_file = entry.file.clone();
-                        s.status_text = format!("{kind}，正在播放：{}", entry.file);
-                        s.status_kind = StatusKind::Playing;
+                        update_ui(
+                            &mut s,
+                            Some(&ocr_preview),
+                            &msg,
+                            StatusKind::Playing,
+                            Some(Some(&entry.file)),
+                        )
                     }
                     VoiceGateAction::None => {
                         let mut s = shared.lock().unwrap();
-                        s.last_ocr_text = ocr_preview;
                         if gate.held_entry_id() == Some(matched.entry_id.as_str()) {
-                            s.status_text =
-                                format!("同一字幕保持中，不重复播放：{}", entry.file);
-                            s.status_kind = StatusKind::Playing;
+                            let msg = format!("同一字幕保持中，不重复播放：{}", entry.file);
+                            update_ui(
+                                &mut s,
+                                Some(&ocr_preview),
+                                &msg,
+                                StatusKind::Playing,
+                                None,
+                            )
                         } else {
-                            s.status_text = "已识别，等待连续 2 帧确认…".to_string();
-                            s.status_kind = StatusKind::Working;
+                            update_ui(
+                                &mut s,
+                                Some(&ocr_preview),
+                                "已识别，等待连续 2 帧确认…",
+                                StatusKind::Working,
+                                None,
+                            )
                         }
                     }
                     VoiceGateAction::StoppedAfterMisses => {
                         audio.stop();
                         let mut s = shared.lock().unwrap();
-                        s.last_ocr_text = ocr_preview;
-                        s.last_matched_file.clear();
-                        s.status_text =
-                            "字幕连续 3 帧缺失，已停止并重置；同一句再次稳定出现时会重新播放。"
-                                .to_string();
-                        s.status_kind = StatusKind::Working;
+                        update_ui(
+                            &mut s,
+                            Some(&ocr_preview),
+                            "字幕已消失，已停止并重置；同一句再次出现时会重新播放。",
+                            StatusKind::Working,
+                            Some(None),
+                        )
                     }
                 }
             }
-        }
+        };
 
-        ctx.request_repaint();
+        if ui_changed {
+            ctx.request_repaint();
+        }
         sleep_remainder(tick_start, &is_active);
     }
 
@@ -793,7 +870,7 @@ fn hash_pixels_fnv1a(bytes: &[u8]) -> u64 {
 }
 
 fn sleep_remainder(tick_start: Instant, is_active: &impl Fn() -> bool) {
-    let step = Duration::from_millis(35);
+    let step = Duration::from_millis(20);
     while is_active() {
         let elapsed = tick_start.elapsed();
         if elapsed >= CAPTURE_INTERVAL {
