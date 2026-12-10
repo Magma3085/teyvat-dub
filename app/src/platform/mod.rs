@@ -1,6 +1,8 @@
 use std::fmt;
 
-use crate::core::crop_geometry::PixelRect;
+#[cfg(not(target_os = "windows"))]
+use crate::core::crop_geometry;
+use crate::core::crop_geometry::{NormalizedRect, PixelRect};
 use crate::core::ocr_grouping::OcrLine;
 
 #[cfg(target_os = "macos")]
@@ -182,6 +184,92 @@ pub fn capture_window(window_id: u64) -> Result<CaptureFrame, CaptureError> {
     {
         let _ = window_id;
         Err(CaptureError::Failed("当前操作系统不支持窗口捕获".to_string()))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum CaptureTick {
+    /// A new cropped subtitle frame ready for OCR.
+    Frame {
+        window: ShareableWindow,
+        cropped: CapturedImage,
+        /// True when pixel bytes are already in BGRA8 order (avoids swap for Windows OCR).
+        is_bgra: bool,
+    },
+    /// The window is still active and produced no new frame since the previous tick.
+    #[allow(dead_code)]
+    Unchanged { window: ShareableWindow },
+}
+
+/// Long-lived capture session used by the 350 ms playback loop.
+/// On Windows this keeps a single GraphicsCaptureSession alive for the entire
+/// run instead of starting/stopping WGC every tick (which causes DWM
+/// DirectFlip/MPO transitions and overlay flickering), and copies only the
+/// cropped subtitle sub-rectangle from GPU memory.
+pub struct WindowCaptureSession {
+    #[cfg(target_os = "windows")]
+    inner: windows::PersistentCaptureSession,
+    #[cfg(not(target_os = "windows"))]
+    window_id: u64,
+}
+
+impl WindowCaptureSession {
+    pub fn open(window_id: u64) -> Result<Self, CaptureError> {
+        #[cfg(target_os = "windows")]
+        {
+            Ok(Self {
+                inner: windows::PersistentCaptureSession::open(window_id)?,
+            })
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Ok(Self { window_id })
+        }
+    }
+
+    pub fn next_cropped_frame(
+        &mut self,
+        selection: NormalizedRect,
+    ) -> Result<CaptureTick, CaptureError> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.next_cropped_frame(selection)
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let frame = capture_window(self.window_id)?;
+            let rect =
+                crop_geometry::pixel_crop_rect(selection, frame.image.width, frame.image.height)
+                    .ok_or_else(|| {
+                        CaptureError::Failed("字幕框选区域无效，请重新框选".to_string())
+                    })?;
+            let cropped = frame.image.crop(rect).ok_or_else(|| {
+                CaptureError::Failed("字幕框选区域越界，请重新框选".to_string())
+            })?;
+            Ok(CaptureTick::Frame {
+                window: frame.window,
+                cropped,
+                is_bgra: false,
+            })
+        }
+    }
+}
+
+pub fn recognize_image(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    is_bgra: bool,
+    orientation: u32,
+) -> Result<Vec<OcrLine>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        windows::recognize_pixels(pixels, width, height, is_bgra, orientation)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = is_bgra;
+        recognize_rgba(pixels, width, height, orientation)
     }
 }
 

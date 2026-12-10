@@ -544,11 +544,28 @@ fn run_capture_loop(
         ctx.request_repaint();
     };
 
+    let mut session = match platform::WindowCaptureSession::open(window_id) {
+        Ok(s) => s,
+        Err(err) => {
+            if is_active() {
+                stop_with_error(
+                    format!("截取已停止：{err}"),
+                    err.is_permission_denied(),
+                    &mut audio,
+                );
+            }
+            return;
+        }
+    };
+
+    let mut last_frame_hash: Option<(u32, u32, u64)> = None;
+    let mut last_resolution: Option<(String, bool, SubtitleResolution)> = None;
+
     while is_active() {
         let tick_start = Instant::now();
 
-        let frame = match platform::capture_window(window_id) {
-            Ok(f) => f,
+        let tick = match session.next_cropped_frame(selection) {
+            Ok(t) => t,
             Err(err) => {
                 if is_active() {
                     stop_with_error(
@@ -564,79 +581,102 @@ fn run_capture_loop(
             break;
         }
 
-        // Keep window title/size up to date in UI.
-        {
-            let mut s = shared.lock().unwrap();
-            if s.selected_window.as_ref().map(|w| w.id) == Some(frame.window.id) {
-                s.selected_window = Some(frame.window);
-            }
-        }
-
-        let Some(crop_rect) =
-            crop_geometry::pixel_crop_rect(selection, frame.image.width, frame.image.height)
-        else {
-            stop_with_error(
-                "字幕框选区域无效，已停止。请重新框选。".to_string(),
-                false,
-                &mut audio,
-            );
-            return;
-        };
-        let Some(cropped) = frame.image.crop(crop_rect) else {
-            stop_with_error(
-                "字幕框选区域越界，已停止。请重新框选。".to_string(),
-                false,
-                &mut audio,
-            );
-            return;
-        };
-
-        let ocr_lines = match platform::recognize_rgba(
-            &cropped.rgba,
-            cropped.width,
-            cropped.height,
-            1,
-        ) {
-            Ok(lines) => lines,
-            Err(err) => {
-                if !is_active() {
-                    break;
+        let (ocr_preview, has_text, resolution) = match tick {
+            platform::CaptureTick::Unchanged { window } => {
+                {
+                    let mut s = shared.lock().unwrap();
+                    if s.selected_window.as_ref().map(|w| w.id) == Some(window.id) {
+                        s.selected_window = Some(window);
+                    }
                 }
-                let action = gate.consume(None);
-                let mut s = shared.lock().unwrap();
-                if action == VoiceGateAction::StoppedAfterMisses {
-                    audio.stop();
-                    s.last_matched_file.clear();
-                    s.status_text =
-                        "字幕连续 3 帧缺失，已停止并重置；同一句再次稳定出现时会重新播放。"
-                            .to_string();
-                    s.status_kind = StatusKind::Working;
+                match last_resolution.clone() {
+                    Some(cached) => cached,
+                    None => {
+                        sleep_remainder(tick_start, &is_active);
+                        continue;
+                    }
+                }
+            }
+            platform::CaptureTick::Frame {
+                window,
+                cropped,
+                is_bgra,
+            } => {
+                {
+                    let mut s = shared.lock().unwrap();
+                    if s.selected_window.as_ref().map(|w| w.id) == Some(window.id) {
+                        s.selected_window = Some(window);
+                    }
+                }
+
+                let frame_sig = (
+                    cropped.width,
+                    cropped.height,
+                    hash_pixels_fnv1a(&cropped.rgba),
+                );
+                if last_frame_hash == Some(frame_sig) {
+                    if let Some(cached) = last_resolution.clone() {
+                        cached
+                    } else {
+                        sleep_remainder(tick_start, &is_active);
+                        continue;
+                    }
                 } else {
-                    s.status_text = format!("文字识别失败，正在重试：{err}");
-                    s.status_kind = StatusKind::Warning;
+                    let ocr_lines = match platform::recognize_image(
+                        &cropped.rgba,
+                        cropped.width,
+                        cropped.height,
+                        is_bgra,
+                        1,
+                    ) {
+                        Ok(lines) => lines,
+                        Err(err) => {
+                            if !is_active() {
+                                break;
+                            }
+                            last_frame_hash = None;
+                            last_resolution = None;
+                            let action = gate.consume(None);
+                            let mut s = shared.lock().unwrap();
+                            if action == VoiceGateAction::StoppedAfterMisses {
+                                audio.stop();
+                                s.last_matched_file.clear();
+                                s.status_text =
+                                    "字幕连续 3 帧缺失，已停止并重置；同一句再次稳定出现时会重新播放。"
+                                        .to_string();
+                                s.status_kind = StatusKind::Working;
+                            } else {
+                                s.status_text = format!("文字识别失败，正在重试：{err}");
+                                s.status_kind = StatusKind::Warning;
+                            }
+                            ctx.request_repaint();
+                            sleep_remainder(tick_start, &is_active);
+                            continue;
+                        }
+                    };
+                    if !is_active() {
+                        break;
+                    }
+
+                    let texts: Vec<String> = ocr_lines
+                        .into_iter()
+                        .map(|l| l.text)
+                        .filter(|t| !t.is_empty())
+                        .collect();
+                    let has_text = !texts.is_empty();
+                    let ocr_preview = if !has_text {
+                        "（未识别到文字）".to_string()
+                    } else {
+                        texts.join(" / ")
+                    };
+                    let resolution = subtitle_extractor::resolve_subtitle(&texts, &pack);
+                    last_frame_hash = Some(frame_sig);
+                    last_resolution = Some((ocr_preview.clone(), has_text, resolution.clone()));
+                    (ocr_preview, has_text, resolution)
                 }
-                ctx.request_repaint();
-                sleep_remainder(tick_start, &is_active);
-                continue;
             }
         };
 
-        if !is_active() {
-            break;
-        }
-
-        let texts: Vec<String> = ocr_lines
-            .into_iter()
-            .map(|l| l.text)
-            .filter(|t| !t.is_empty())
-            .collect();
-        let ocr_preview = if texts.is_empty() {
-            "（未识别到文字）".to_string()
-        } else {
-            texts.join(" / ")
-        };
-
-        let resolution = subtitle_extractor::resolve_subtitle(&texts, &pack);
         match resolution {
             SubtitleResolution::Ambiguous(_) => {
                 let action = gate.consume(None);
@@ -666,7 +706,7 @@ fn run_capture_loop(
                             .to_string();
                     s.status_kind = StatusKind::Working;
                 } else {
-                    s.status_text = if texts.is_empty() {
+                    s.status_text = if !has_text {
                         "字幕框选内暂无文字。".to_string()
                     } else {
                         "未匹配到本地语音。".to_string()
@@ -736,6 +776,20 @@ fn run_capture_loop(
     }
 
     audio.stop();
+}
+
+fn hash_pixels_fnv1a(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for chunk in bytes.chunks_exact(8) {
+        let word = u64::from_ne_bytes(chunk.try_into().unwrap());
+        hash ^= word;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    for &b in bytes.chunks_exact(8).remainder() {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 fn sleep_remainder(tick_start: Instant, is_active: &impl Fn() -> bool) {
