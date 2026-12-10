@@ -58,6 +58,23 @@ impl VoiceAudioPlayer {
         self.current_file = None;
     }
 
+    pub fn is_playing(&self) -> bool {
+        self.sink.as_ref().map(|s| !s.empty()).unwrap_or(false)
+    }
+
+    /// Returns `true` exactly once when the active voice clip finishes playing
+    /// naturally (not stopped or interrupted). Consumes the finished sink.
+    pub fn take_finished(&mut self) -> bool {
+        if let Some(sink) = self.sink.as_ref() {
+            if sink.empty() {
+                self.sink = None;
+                self.current_file = None;
+                return true;
+            }
+        }
+        false
+    }
+
     #[allow(dead_code)]
     pub fn current_file(&self) -> Option<&str> {
         self.current_file.as_deref()

@@ -13,7 +13,8 @@ enum {
     GVW_ERR_NO_WINDOWS = 2,
     GVW_ERR_WINDOW_UNAVAILABLE = 3,
     GVW_ERR_EMPTY_IMAGE = 4,
-    GVW_ERR_FAILED = 5
+    GVW_ERR_FAILED = 5,
+    GVW_NOT_FOREGROUND = 10
 };
 
 typedef struct {
@@ -492,6 +493,66 @@ int32_t gvw_macos_ocr_rgba(
 
         out_list->items = items;
         out_list->count = outCount;
+        return GVW_OK;
+    }
+}
+
+/// Sends a Spacebar press if the owning application of `window_id` is currently
+/// frontmost. Returns GVW_OK when sent, GVW_NOT_FOREGROUND when not frontmost,
+/// or GVW_ERR_PERMISSION_DENIED / GVW_ERR_FAILED on error.
+int32_t gvw_macos_send_space_if_foreground(uint32_t window_id, char **out_err) {
+    @autoreleasepool {
+        if (out_err) *out_err = NULL;
+
+        CFArrayRef list = CGWindowListCopyWindowInfo(
+            kCGWindowListOptionIncludingWindow,
+            (CGWindowID)window_id
+        );
+        if (!list) {
+            return GVW_NOT_FOREGROUND;
+        }
+        pid_t targetPid = 0;
+        if (CFArrayGetCount(list) > 0) {
+            CFDictionaryRef info = (CFDictionaryRef)CFArrayGetValueAtIndex(list, 0);
+            CFNumberRef pidNum = (CFNumberRef)CFDictionaryGetValue(info, kCGWindowOwnerPID);
+            if (pidNum) {
+                int pidVal = 0;
+                if (CFNumberGetValue(pidNum, kCFNumberIntType, &pidVal)) {
+                    targetPid = (pid_t)pidVal;
+                }
+            }
+        }
+        CFRelease(list);
+
+        if (targetPid <= 0) {
+            return GVW_NOT_FOREGROUND;
+        }
+
+        NSRunningApplication *front = [[NSWorkspace sharedWorkspace] frontmostApplication];
+        if (!front || front.processIdentifier != targetPid) {
+            return GVW_NOT_FOREGROUND;
+        }
+
+        if (!CGPreflightPostEventAccess()) {
+            CGRequestPostEventAccess();
+            gvw_set_err(out_err, @"未获得辅助功能权限，请在“系统设置 > 隐私与安全性 > 辅助功能”中允许“提瓦特伴音”");
+            return GVW_ERR_PERMISSION_DENIED;
+        }
+
+        // macOS virtual key code 49 = kVK_Space.
+        CGEventRef down = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)49, true);
+        CGEventRef up = CGEventCreateKeyboardEvent(NULL, (CGKeyCode)49, false);
+        if (!down || !up) {
+            if (down) CFRelease(down);
+            if (up) CFRelease(up);
+            gvw_set_err(out_err, @"创建空格键盘事件失败");
+            return GVW_ERR_FAILED;
+        }
+        CGEventPost(kCGHIDEventTap, down);
+        usleep(45000);
+        CGEventPost(kCGHIDEventTap, up);
+        CFRelease(down);
+        CFRelease(up);
         return GVW_OK;
     }
 }

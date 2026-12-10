@@ -18,6 +18,7 @@ use crate::platform::{self, CapturedImage, ShareableWindow};
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(150);
 const RUNTIME_MISS_LIMIT: usize = 6; // ~900 ms at 150 ms interval
 const CURSOR_EXPIRY: Duration = Duration::from_secs(120);
+const AUTO_ADVANCE_DELAY: Duration = Duration::from_millis(250);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusKind {
@@ -64,6 +65,7 @@ struct SharedState {
     last_ocr_text: String,
     last_matched_file: String,
     cursor_order: Option<u32>,
+    auto_advance_space: bool,
     permission_needed: bool,
 }
 
@@ -93,6 +95,7 @@ impl Default for SharedState {
             last_ocr_text: String::new(),
             last_matched_file: String::new(),
             cursor_order: None,
+            auto_advance_space: false,
             permission_needed: false,
         }
     }
@@ -172,6 +175,7 @@ struct WorkshopApp {
     pack_generation: Arc<AtomicU64>,
     cursor_reset_gen: Arc<AtomicU64>,
     preview_refresh_requested: Arc<AtomicBool>,
+    auto_advance_enabled: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
 
     preview_texture: Option<TextureHandle>,
@@ -189,6 +193,7 @@ impl WorkshopApp {
             pack_generation: Arc::new(AtomicU64::new(0)),
             cursor_reset_gen: Arc::new(AtomicU64::new(0)),
             preview_refresh_requested: Arc::new(AtomicBool::new(false)),
+            auto_advance_enabled: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             preview_texture: None,
             drag_start: None,
@@ -503,6 +508,7 @@ impl WorkshopApp {
         let run_gen = Arc::clone(&self.run_generation);
         let cursor_reset = Arc::clone(&self.cursor_reset_gen);
         let preview_req = Arc::clone(&self.preview_refresh_requested);
+        let auto_advance = Arc::clone(&self.auto_advance_enabled);
         let stop_flag = Arc::clone(&self.stop_flag);
         let ctx = self.ctx.clone();
 
@@ -516,10 +522,17 @@ impl WorkshopApp {
                 run_gen,
                 cursor_reset,
                 preview_req,
+                auto_advance,
                 stop_flag,
                 ctx,
             );
         });
+    }
+
+    fn set_auto_advance(&mut self, enabled: bool) {
+        self.auto_advance_enabled.store(enabled, Ordering::SeqCst);
+        let mut s = self.shared.lock().unwrap();
+        s.auto_advance_space = enabled;
     }
 
     fn reset_cursor(&mut self) {
@@ -588,6 +601,7 @@ fn run_capture_loop(
     run_gen: Arc<AtomicU64>,
     cursor_reset: Arc<AtomicU64>,
     preview_refresh_requested: Arc<AtomicBool>,
+    auto_advance_enabled: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     ctx: egui::Context,
 ) {
@@ -596,6 +610,9 @@ fn run_capture_loop(
     let mut cursor: Option<u32> = None;
     let mut last_cursor_activity: Option<Instant> = None;
     let mut seen_reset_gen = cursor_reset.load(Ordering::SeqCst);
+    let mut playing_entry_id: Option<String> = None;
+    let mut pending_advance: Option<(String, Instant)> = None;
+    let mut consecutive_non_match: u8 = 0;
 
     let is_active = || !stop_flag.load(Ordering::SeqCst) && run_gen.load(Ordering::SeqCst) == token;
 
@@ -771,6 +788,8 @@ fn run_capture_loop(
                             let mut s = shared.lock().unwrap();
                             if action == VoiceGateAction::StoppedAfterMisses {
                                 audio.stop();
+                                playing_entry_id = None;
+                                pending_advance = None;
                                 s.last_matched_file.clear();
                                 s.status_text =
                                     "字幕已消失，已停止并重置；同一句再次出现时会重新播放。"
@@ -835,12 +854,19 @@ fn run_capture_loop(
             changed
         };
 
+        let frame_matched_id: Option<String> = match &resolution {
+            SubtitleResolution::Matched(m) => Some(m.entry_id.clone()),
+            _ => None,
+        };
+
         let ui_changed = match resolution {
             SubtitleResolution::Ambiguous(_) => {
                 let action = gate.consume(None);
                 let mut s = shared.lock().unwrap();
                 if action == VoiceGateAction::StoppedAfterMisses {
                     audio.stop();
+                    playing_entry_id = None;
+                    pending_advance = None;
                     update_ui(
                         &mut s,
                         Some(&ocr_preview),
@@ -863,6 +889,8 @@ fn run_capture_loop(
                 let mut s = shared.lock().unwrap();
                 if action == VoiceGateAction::StoppedAfterMisses {
                     audio.stop();
+                    playing_entry_id = None;
+                    pending_advance = None;
                     update_ui(
                         &mut s,
                         Some(&ocr_preview),
@@ -890,6 +918,8 @@ fn run_capture_loop(
                     let action = gate.consume(None);
                     if action == VoiceGateAction::StoppedAfterMisses {
                         audio.stop();
+                        playing_entry_id = None;
+                        pending_advance = None;
                         let mut s = shared.lock().unwrap();
                         if update_ui(
                             &mut s,
@@ -913,6 +943,9 @@ fn run_capture_loop(
                             stop_with_error(format!("本地音频播放失败：{err}"), false, &mut audio);
                             return;
                         }
+                        playing_entry_id = Some(matched.entry_id.clone());
+                        pending_advance = None;
+                        consecutive_non_match = 0;
                         if let Some(ord) = entry.order {
                             cursor = Some(ord);
                             last_cursor_activity = Some(Instant::now());
@@ -944,14 +977,22 @@ fn run_capture_loop(
                             if cursor.is_some() {
                                 last_cursor_activity = Some(Instant::now());
                             }
-                            let msg = format!("同一字幕保持中，不重复播放：{}", entry.file);
-                            update_ui(
-                                &mut s,
-                                Some(&ocr_preview),
-                                &msg,
-                                StatusKind::Playing,
-                                None,
-                            )
+                            if audio.is_playing() {
+                                let msg = format!("同一字幕保持中，不重复播放：{}", entry.file);
+                                update_ui(
+                                    &mut s,
+                                    Some(&ocr_preview),
+                                    &msg,
+                                    StatusKind::Playing,
+                                    None,
+                                )
+                            } else if s.last_ocr_text != ocr_preview {
+                                s.last_ocr_text.clear();
+                                s.last_ocr_text.push_str(&ocr_preview);
+                                true
+                            } else {
+                                false
+                            }
                         } else {
                             update_ui(
                                 &mut s,
@@ -964,6 +1005,8 @@ fn run_capture_loop(
                     }
                     VoiceGateAction::StoppedAfterMisses => {
                         audio.stop();
+                        playing_entry_id = None;
+                        pending_advance = None;
                         let mut s = shared.lock().unwrap();
                         update_ui(
                             &mut s,
@@ -977,7 +1020,81 @@ fn run_capture_loop(
             }
         };
 
-        if ui_changed {
+        // Track whether the active line is still visibly on screen.
+        if let Some(active_id) = pending_advance
+            .as_ref()
+            .map(|(id, _)| id.as_str())
+            .or(playing_entry_id.as_deref())
+        {
+            if frame_matched_id.as_deref() == Some(active_id) {
+                consecutive_non_match = 0;
+            } else {
+                consecutive_non_match = consecutive_non_match.saturating_add(1);
+            }
+        } else {
+            consecutive_non_match = 0;
+        }
+
+        // Guard 1 & 2: Arm auto-advance only when the audio clip finishes
+        // naturally (not stopped/interrupted) and the same subtitle is still held.
+        if audio.take_finished() {
+            if let Some(finished_id) = playing_entry_id.take() {
+                if auto_advance_enabled.load(Ordering::SeqCst)
+                    && gate.held_entry_id() == Some(finished_id.as_str())
+                    && consecutive_non_match <= 1
+                {
+                    pending_advance = Some((finished_id, Instant::now() + AUTO_ADVANCE_DELAY));
+                }
+            }
+        }
+
+        // Guard 3: Fire Space only after the brief natural pause, while the same
+        // subtitle is visibly present AND the target game window is foreground.
+        let mut advance_ui_changed = false;
+        if let Some((armed_id, due)) = pending_advance.clone() {
+            if !auto_advance_enabled.load(Ordering::SeqCst)
+                || gate.held_entry_id() != Some(armed_id.as_str())
+                || consecutive_non_match >= 2
+            {
+                pending_advance = None;
+            } else if Instant::now() >= due && consecutive_non_match == 0 {
+                pending_advance = None;
+                match platform::send_space_if_foreground(window_id) {
+                    Ok(platform::AutoAdvanceOutcome::Sent) => {
+                        let mut s = shared.lock().unwrap();
+                        advance_ui_changed = update_ui(
+                            &mut s,
+                            None,
+                            "本句语音已播完，已自动按空格进入下一句。",
+                            StatusKind::Working,
+                            None,
+                        );
+                    }
+                    Ok(platform::AutoAdvanceOutcome::NotForeground) => {
+                        let mut s = shared.lock().unwrap();
+                        advance_ui_changed = update_ui(
+                            &mut s,
+                            None,
+                            "本句语音已播完（游戏窗口未在前台，已跳过自动空格）。",
+                            StatusKind::Working,
+                            None,
+                        );
+                    }
+                    Err(err) => {
+                        let mut s = shared.lock().unwrap();
+                        advance_ui_changed = update_ui(
+                            &mut s,
+                            None,
+                            &format!("自动按空格失败：{err}"),
+                            StatusKind::Warning,
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        if ui_changed || advance_ui_changed {
             ctx.request_repaint();
         }
         sleep_remainder(tick_start, &is_active);
@@ -1093,6 +1210,7 @@ impl eframe::App for WorkshopApp {
                 last_ocr_text: s.last_ocr_text.clone(),
                 last_matched_file: s.last_matched_file.clone(),
                 cursor_order: s.cursor_order,
+                auto_advance_space: s.auto_advance_space,
                 permission_needed: s.permission_needed,
             }
         };
@@ -1105,6 +1223,7 @@ impl eframe::App for WorkshopApp {
         let mut want_clear_selection = false;
         let mut want_preset: Option<SubtitlePreset> = None;
         let mut want_reset_cursor = false;
+        let mut new_auto_advance: Option<bool> = None;
         let mut want_start = false;
         let mut want_stop = false;
         let mut picked_window: Option<ShareableWindow> = None;
@@ -1508,6 +1627,24 @@ impl eframe::App for WorkshopApp {
                             }
                         });
                     }
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        let mut enabled = snapshot.auto_advance_space;
+                        if ui
+                            .checkbox(&mut enabled, "语音播完自动按空格下一句")
+                            .changed()
+                        {
+                            new_auto_advance = Some(enabled);
+                        }
+                        ui.small(
+                            egui::RichText::new(if cfg!(target_os = "windows") {
+                                "请关闭游戏内「自动」；仅键鼠模式且游戏在前台时生效；本地原神需右键以管理员运行"
+                            } else {
+                                "请关闭游戏内「自动」；仅游戏窗口在前台时生效，需授予辅助功能权限"
+                            })
+                            .weak(),
+                        );
+                    });
                 });
             });
         });
@@ -1637,6 +1774,9 @@ impl eframe::App for WorkshopApp {
         if want_reset_cursor {
             self.reset_cursor();
         }
+        if let Some(enabled) = new_auto_advance {
+            self.set_auto_advance(enabled);
+        }
         if let Some(norm) = new_selection {
             self.update_selection(Some(norm));
         }
@@ -1686,6 +1826,7 @@ struct UiSnapshot {
     last_ocr_text: String,
     last_matched_file: String,
     cursor_order: Option<u32>,
+    auto_advance_space: bool,
     permission_needed: bool,
 }
 

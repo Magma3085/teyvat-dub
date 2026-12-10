@@ -2,13 +2,16 @@ use std::ffi::{c_char, CStr};
 use std::ptr;
 
 use crate::core::ocr_grouping::{group_ocr_lines, OcrBox, OcrLine, OcrRawItem};
-use crate::platform::{CaptureError, CaptureFrame, CapturedImage, ShareableWindow};
+use crate::platform::{
+    AutoAdvanceOutcome, CaptureError, CaptureFrame, CapturedImage, ShareableWindow,
+};
 
 const GVW_OK: i32 = 0;
 const GVW_ERR_PERMISSION_DENIED: i32 = 1;
 const GVW_ERR_NO_WINDOWS: i32 = 2;
 const GVW_ERR_WINDOW_UNAVAILABLE: i32 = 3;
 const GVW_ERR_EMPTY_IMAGE: i32 = 4;
+const GVW_NOT_FOREGROUND: i32 = 10;
 
 #[repr(C)]
 struct GvwWindowInfo {
@@ -72,6 +75,7 @@ extern "C" {
         out_list: *mut GvwOcrList,
         out_err: *mut *mut c_char,
     ) -> i32;
+    fn gvw_macos_send_space_if_foreground(window_id: u32, out_err: *mut *mut c_char) -> i32;
 }
 
 unsafe fn take_c_string(ptr: *mut c_char) -> String {
@@ -263,5 +267,25 @@ pub fn recognize_rgba(
         }
         gvw_macos_free_ocr_list(&mut raw_list);
         Ok(group_ocr_lines(raw_items))
+    }
+}
+
+pub fn send_space_if_foreground(window_id: u64) -> Result<AutoAdvanceOutcome, String> {
+    let Ok(win_id) = u32::try_from(window_id) else {
+        return Ok(AutoAdvanceOutcome::NotForeground);
+    };
+    unsafe {
+        let mut err_ptr: *mut c_char = ptr::null_mut();
+        let status = gvw_macos_send_space_if_foreground(win_id, &mut err_ptr);
+        let err_msg = take_c_string(err_ptr);
+        match status {
+            GVW_OK => Ok(AutoAdvanceOutcome::Sent),
+            GVW_NOT_FOREGROUND => Ok(AutoAdvanceOutcome::NotForeground),
+            _ => Err(if err_msg.is_empty() {
+                "发送空格键事件失败".to_string()
+            } else {
+                err_msg
+            }),
+        }
     }
 }

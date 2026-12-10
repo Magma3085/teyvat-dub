@@ -281,6 +281,28 @@ pub fn recognize_image(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AutoAdvanceOutcome {
+    Sent,
+    NotForeground,
+}
+
+pub fn send_space_if_foreground(window_id: u64) -> Result<AutoAdvanceOutcome, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::send_space_if_foreground(window_id)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::send_space_if_foreground(window_id)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = window_id;
+        Err("当前操作系统不支持模拟空格键".to_string())
+    }
+}
+
 pub fn recognize_rgba(
     rgba: &[u8],
     width: u32,

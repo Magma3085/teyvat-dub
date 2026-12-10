@@ -41,14 +41,21 @@ use windows::Win32::System::WinRT::Direct3D11::{
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
+    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_SPACE,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    EnumWindows, GetAncestor, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
+    IsWindowVisible, GA_ROOT, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
 };
 
 use crate::core::crop_geometry::{self, NormalizedRect, PixelRect};
 use crate::core::ocr_grouping::{group_ocr_lines, OcrBox, OcrLine, OcrRawItem};
-use crate::platform::{CaptureError, CaptureFrame, CaptureTick, CapturedImage, ShareableWindow};
+use crate::platform::{
+    AutoAdvanceOutcome, CaptureError, CaptureFrame, CaptureTick, CapturedImage, ShareableWindow,
+};
 
 const PW_RENDERFULLCONTENT: u32 = 0x0000_0002;
 
@@ -898,4 +905,50 @@ fn create_ocr_engine() -> Result<OcrEngine, String> {
         return Ok(engine);
     }
     Err("无法初始化 Windows 简体中文 OCR 引擎。请在“Windows 设置 > 时间和语言 > 语言”中添加“中文（简体）”语言包后重试。".to_string())
+}
+
+pub fn send_space_if_foreground(window_id: u64) -> Result<AutoAdvanceOutcome, String> {
+    let target = hwnd_from_id(window_id);
+    if target.0.is_null() {
+        return Ok(AutoAdvanceOutcome::NotForeground);
+    }
+    let fg = unsafe { GetForegroundWindow() };
+    if fg.0.is_null() {
+        return Ok(AutoAdvanceOutcome::NotForeground);
+    }
+    let fg_root = unsafe { GetAncestor(fg, GA_ROOT) };
+    if fg != target && fg_root != target {
+        return Ok(AutoAdvanceOutcome::NotForeground);
+    }
+
+    let raw_scan = unsafe { MapVirtualKeyW(VK_SPACE.0 as u32, MAPVK_VK_TO_VSC) } as u16;
+    let scan = if raw_scan == 0 { 0x39 } else { raw_scan };
+
+    let make_key = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VK_SPACE,
+                wScan: scan,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+
+    let down = [make_key(KEYBD_EVENT_FLAGS(0))];
+    let up = [make_key(KEYEVENTF_KEYUP)];
+    let input_size = std::mem::size_of::<INPUT>() as i32;
+
+    let sent_down = unsafe { SendInput(&down, input_size) };
+    if sent_down == 0 {
+        return Err("系统拦截了模拟空格（本地原神请右键以管理员身份运行本工具）".to_string());
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    let sent_up = unsafe { SendInput(&up, input_size) };
+    if sent_up == 0 {
+        return Err("释放空格键被系统拦截".to_string());
+    }
+    Ok(AutoAdvanceOutcome::Sent)
 }
