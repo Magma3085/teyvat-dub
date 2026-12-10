@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::core::crop_geometry::{self, NormalizedRect, PixelRect, RectF};
+use crate::core::crop_geometry::{self, NormalizedRect, PixelRect, RectF, SubtitlePreset};
 use crate::core::ocr_grouping::{group_ocr_lines, OcrBox, OcrRawItem};
 use crate::core::pack_loader;
 use crate::core::pack_model::{PlayerIndex, VoiceEntry, VoicePack, VoiceSignature};
@@ -396,6 +396,28 @@ fn test_matching(ctx: &mut TestContext, workspace: &Path) {
             matches(&speaker_and_tail, &id_long, SubtitleMatchKind::Exact),
             "同时剥离首行说话人与末行图标后精确匹配",
         );
+
+        let missing_head2_and_glued_tail = subtitle_extractor::resolve_subtitle(
+            &[
+                "，据说是一位带着兜帽又一头白发的神秘女士，“难道不是萨杜诺娃请来刺杀阿尔维斯大".to_string(),
+                "公的刺客吗。 0".to_string(),
+                "0".to_string(),
+            ],
+            &ext_pack,
+        );
+        ctx.expect(
+            matches(&missing_head2_and_glued_tail, &id_long, SubtitleMatchKind::Fuzzy),
+            "缺开头 2 字 + 句末粘连 0 通过 4-gram 片段哈希成功命中",
+        );
+
+        let heavy_ocr_noise = subtitle_extractor::resolve_subtitle(
+            &["据说是一位带看兜帽又一头白发的神密女士难道不是萨杜诺娃请来刺杀阿尔维斯大公的刺客".to_string()],
+            &ext_pack,
+        );
+        ctx.expect(
+            matches(&heavy_ocr_noise, &id_long, SubtitleMatchKind::Fuzzy),
+            "长句多处漏字+错字通过 4-gram 片段哈希稳定命中",
+        );
     } else {
         ctx.fail("扩展容错测试准备失败");
     }
@@ -744,6 +766,12 @@ fn test_geometry(ctx: &mut TestContext) {
         NormalizedRect::new(0.0, 0.0, 0.0, 0.0),
         "非有限浮点输入被安全归零",
     );
+
+    let pc_auto = SubtitlePreset::GenshinPc.normalized_rect(1920, 1080);
+    ctx.expect(
+        pc_auto.map(|r| r.is_usable(0.01) && r.y > 0.80 && r.y + r.height < 0.96).unwrap_or(false),
+        "PC 自动字幕预设覆盖白字对白且避开说话人与底部菱形",
+    );
 }
 
 fn test_ocr_grouping(ctx: &mut TestContext) {
@@ -883,7 +911,7 @@ fn test_validation(ctx: &mut TestContext, workspace: &Path) {
     let _ = fs::create_dir_all(&wrong_ver);
     let _ = fs::write(
         wrong_ver.join("player-index.json"),
-        br#"{"version":2,"entries":[]}"#,
+        br#"{"version":3,"entries":[]}"#,
     );
     ctx.expect(
         pack_loader::load_voice_pack(&wrong_ver).is_err(),
@@ -902,6 +930,7 @@ fn test_validation(ctx: &mut TestContext, workspace: &Path) {
                 digest: text_normalizer::digest_normalized(""),
                 length: 0,
                 deletions: Vec::new(),
+                ngrams: Vec::new(),
             }],
         }],
     );

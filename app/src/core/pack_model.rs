@@ -10,6 +10,8 @@ pub struct VoiceSignature {
     pub digest: String,
     pub length: usize,
     pub deletions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ngrams: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +48,12 @@ struct IndexKey {
     length: usize,
 }
 
+#[derive(Debug, Clone)]
+struct NgramSignatureMeta {
+    entry_id: String,
+    ngram_count: usize,
+}
+
 /// Pure lookup logic. Never touches the filesystem and never picks a winner
 /// when more than one identity is possible.
 #[derive(Debug, Clone)]
@@ -53,6 +61,8 @@ pub struct VoiceMatcher {
     exact_by_digest: HashMap<String, BTreeSet<String>>,
     exact_by_digest_length: HashMap<IndexKey, BTreeSet<String>>,
     deletion_by_result: HashMap<IndexKey, BTreeSet<String>>,
+    ngram_posting: HashMap<u64, Vec<usize>>,
+    ngram_sigs: Vec<NgramSignatureMeta>,
     max_signature_len: usize,
 }
 
@@ -61,6 +71,8 @@ impl VoiceMatcher {
         let mut exact_by_digest: HashMap<String, BTreeSet<String>> = HashMap::new();
         let mut exact_by_digest_length: HashMap<IndexKey, BTreeSet<String>> = HashMap::new();
         let mut deletion_by_result: HashMap<IndexKey, BTreeSet<String>> = HashMap::new();
+        let mut ngram_posting: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut ngram_sigs: Vec<NgramSignatureMeta> = Vec::new();
         let mut max_signature_len = 0usize;
 
         for entry in entries {
@@ -88,6 +100,20 @@ impl VoiceMatcher {
                             .insert(entry.id.clone());
                     }
                 }
+                if !sig.ngrams.is_empty() {
+                    let sig_idx = ngram_sigs.len();
+                    let mut parsed_count = 0usize;
+                    for hex in &sig.ngrams {
+                        if let Some(val) = text_normalizer::parse_hex16_u64(hex) {
+                            ngram_posting.entry(val).or_default().push(sig_idx);
+                            parsed_count += 1;
+                        }
+                    }
+                    ngram_sigs.push(NgramSignatureMeta {
+                        entry_id: entry.id.clone(),
+                        ngram_count: parsed_count,
+                    });
+                }
             }
         }
 
@@ -95,6 +121,8 @@ impl VoiceMatcher {
             exact_by_digest,
             exact_by_digest_length,
             deletion_by_result,
+            ngram_posting,
+            ngram_sigs,
             max_signature_len,
         }
     }
@@ -211,6 +239,92 @@ impl VoiceMatcher {
         }
 
         resolution_for(&identities)
+    }
+
+    /// Tier-3 4-gram shingle overlap lookup for packs that include `ngrams`.
+    /// Tolerates multiple missing, extra, or substituted OCR characters (e.g.
+    /// dropped leading characters on bright backgrounds + trailing noise),
+    /// while requiring a high Dice/overlap score and a clear margin over the
+    /// runner-up to prevent false triggers.
+    pub fn ngram_resolution(&self, normalized: &str) -> MatchResolution {
+        if self.ngram_posting.is_empty() {
+            return MatchResolution::None;
+        }
+        let query_grams = text_normalizer::ngram4_hashes_u64(normalized);
+        let q_len = query_grams.len();
+        if q_len < 4 {
+            return MatchResolution::None;
+        }
+
+        let mut hit_counts: HashMap<usize, usize> = HashMap::new();
+        for gram in &query_grams {
+            if let Some(postings) = self.ngram_posting.get(gram) {
+                for &sig_idx in postings {
+                    *hit_counts.entry(sig_idx).or_insert(0) += 1;
+                }
+            }
+        }
+        if hit_counts.is_empty() {
+            return MatchResolution::None;
+        }
+
+        // Aggregate best (dice_score, hits) per distinct entry_id.
+        let mut best_by_entry: HashMap<&str, (f64, usize)> = HashMap::new();
+        for (sig_idx, hits) in hit_counts {
+            let meta = &self.ngram_sigs[sig_idx];
+            if meta.ngram_count == 0 {
+                continue;
+            }
+            let min_hits = if meta.ngram_count <= 6 || q_len <= 6 {
+                3
+            } else {
+                4
+            };
+            if hits < min_hits {
+                continue;
+            }
+            let dice = (2.0 * hits as f64) / ((q_len + meta.ngram_count) as f64);
+            let precision = hits as f64 / q_len as f64;
+            let recall = hits as f64 / meta.ngram_count as f64;
+            let strong_enough =
+                dice >= 0.52 || (precision.max(recall) >= 0.72 && dice >= 0.44);
+            if !strong_enough {
+                continue;
+            }
+            let entry = best_by_entry
+                .entry(meta.entry_id.as_str())
+                .or_insert((0.0, 0));
+            if dice > entry.0 || (dice == entry.0 && hits > entry.1) {
+                *entry = (dice, hits);
+            }
+        }
+
+        if best_by_entry.is_empty() {
+            return MatchResolution::None;
+        }
+
+        let mut ranked: Vec<(&str, f64, usize)> = best_by_entry
+            .into_iter()
+            .map(|(id, (dice, hits))| (id, dice, hits))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.2.cmp(&a.2)));
+
+        if ranked.len() == 1 {
+            return MatchResolution::Unique(ranked[0].0.to_string());
+        }
+
+        let (top_id, top_dice, top_hits) = ranked[0];
+        let (_, second_dice, second_hits) = ranked[1];
+        if top_dice >= second_dice + 0.14 && top_hits >= second_hits + 2 {
+            MatchResolution::Unique(top_id.to_string())
+        } else {
+            let conflicted: BTreeSet<String> = ranked
+                .into_iter()
+                .take(4)
+                .map(|(id, _, _)| id.to_string())
+                .collect();
+            MatchResolution::Ambiguous(conflicted)
+        }
     }
 
     #[allow(dead_code)]

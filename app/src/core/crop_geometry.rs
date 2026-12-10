@@ -137,6 +137,53 @@ pub fn view_rect_from_normalized(
     }
 }
 
+/// Built-in automatic subtitle region presets so players do not need to
+/// manually draw a selection box for standard Genshin Impact layouts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubtitlePreset {
+    /// Standard PC keyboard/mouse UI (measured on 16:9 game frame):
+    /// covers 1-3 lines of white dialogue text while excluding the speaker
+    /// line above, the diamond continue prompt below, and the UID watermark.
+    GenshinPc,
+    /// Gamepad/controller UI layout (adjustable once gamepad screenshot is measured).
+    GenshinGamepad,
+    /// User dragged a custom rectangle on the preview.
+    Manual,
+}
+
+impl SubtitlePreset {
+    /// Computes the normalized subtitle rectangle for a captured window image.
+    /// Automatically compensates for a top window title bar when a windowed
+    /// capture is slightly taller than 16:9.
+    pub fn normalized_rect(self, image_width: u32, image_height: u32) -> Option<NormalizedRect> {
+        let (rel_x, rel_y, rel_w, rel_h) = match self {
+            Self::GenshinPc => (0.13, 0.835, 0.74, 0.115),
+            Self::GenshinGamepad => (0.13, 0.805, 0.74, 0.125),
+            Self::Manual => return None,
+        };
+
+        if image_width == 0 || image_height == 0 {
+            return Some(NormalizedRect::new(rel_x, rel_y, rel_w, rel_h));
+        }
+
+        let w = image_width as f64;
+        let h = image_height as f64;
+        let target_16_9_h = w * 9.0 / 16.0;
+
+        // If captured window includes a top title bar (height slightly taller
+        // than 16:9, e.g. 1920x1112), anchor the 16:9 game viewport to the bottom.
+        let (vp_y, vp_h) = if h > target_16_9_h * 1.01 && h < target_16_9_h * 1.18 {
+            (h - target_16_9_h, target_16_9_h)
+        } else {
+            (0.0, h)
+        };
+
+        let y = (vp_y + rel_y * vp_h) / h;
+        let height = (rel_h * vp_h) / h;
+        Some(NormalizedRect::new(rel_x, y, rel_w, height))
+    }
+}
+
 /// Pixel crop in top-left-origin pixel space.
 pub fn pixel_crop_rect(
     normalized: NormalizedRect,

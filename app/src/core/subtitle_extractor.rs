@@ -27,7 +27,8 @@ pub fn candidates_from_lines(lines: &[String]) -> Vec<SubtitleCandidate> {
 
     // Genshin displays a small diamond continue prompt below dialogue text
     // that OCR frequently reads as an isolated trailing line like "0", "O", or "v".
-    // Also tolerate an isolated 1-2 char UI artifact line at the bottom.
+    // Also tolerate up to two short trailing noise lines or trailing noise glued
+    // right after sentence-ending punctuation (e.g. "公的刺客吗。 0").
     if cleaned.len() >= 2 {
         let last = cleaned[cleaned.len() - 1];
         let last_norm = text_normalizer::normalize(last);
@@ -35,6 +36,15 @@ pub fn candidates_from_lines(lines: &[String]) -> Vec<SubtitleCandidate> {
         if last_scalars <= 2 && !contains_sentence_terminator(last) {
             let without_last = &cleaned[..cleaned.len() - 1];
             collect_line_variants(without_last, &mut raw_candidates);
+        }
+    }
+
+    // For every generated candidate, also emit a variant that strips 1-2 stray
+    // characters glued after the final sentence terminator (e.g. "。 0").
+    let base_len = raw_candidates.len();
+    for idx in 0..base_len {
+        if let Some(trimmed) = strip_trailing_post_punctuation_noise(&raw_candidates[idx]) {
+            raw_candidates.push(trimmed);
         }
     }
 
@@ -117,6 +127,21 @@ fn contains_sentence_terminator(text: &str) -> bool {
     text.contains(SENTENCE_TERMINATORS)
 }
 
+fn strip_trailing_post_punctuation_noise(text: &str) -> Option<String> {
+    let last_term_idx = text.rfind(SENTENCE_TERMINATORS)?;
+    let term_char = text[last_term_idx..].chars().next()?;
+    let after = &text[last_term_idx + term_char.len_utf8()..];
+    let after_norm = text_normalizer::normalize(after);
+    let after_len = text_normalizer::scalar_count(&after_norm);
+    if after_len >= 1 && after_len <= 2 {
+        let before = text[..last_term_idx + term_char.len_utf8()].trim();
+        if !text_normalizer::normalize(before).is_empty() {
+            return Some(before.to_string());
+        }
+    }
+    None
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubtitleMatchKind {
     Exact,
@@ -176,6 +201,13 @@ pub fn resolve_subtitle(lines: &[String], pack: &VoicePack) -> SubtitleResolutio
     // Tier 2: 2-diff fuzzy match for long candidates (>= 14 scalars)
     if let Some(res) = evaluate_tier(&candidates, pack, SubtitleMatchKind::Fuzzy, |c| {
         pack.matcher.fuzzy_resolution_tier2(&c.normalized)
+    }) {
+        return res;
+    }
+
+    // Tier 3: 4-gram shingle overlap match (for v2 / ngram-enabled packs)
+    if let Some(res) = evaluate_tier(&candidates, pack, SubtitleMatchKind::Fuzzy, |c| {
+        pack.matcher.ngram_resolution(&c.normalized)
     }) {
         return res;
     }

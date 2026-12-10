@@ -65,8 +65,54 @@ pub fn is_lowercase_hex32(value: &str) -> bool {
         .all(|&b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
+pub fn is_lowercase_hex16(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 16 {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|&b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn parse_hex16_u64(value: &str) -> Option<u64> {
+    if !is_lowercase_hex16(value) {
+        return None;
+    }
+    u64::from_str_radix(value, 16).ok()
+}
+
+/// Computes deduplicated 4-character sliding-window 64-bit hashes (16-char
+/// lowercase hex, first 8 bytes of SHA-256) for normalized text of >= 4 scalars.
+pub fn ngram4_hashes_u64(normalized: &str) -> Vec<u64> {
+    let chars: Vec<char> = normalized.chars().collect();
+    if chars.len() < 4 {
+        return Vec::new();
+    }
+    let mut set = BTreeSet::new();
+    let mut buf = String::with_capacity(16);
+    for window in chars.windows(4) {
+        buf.clear();
+        for &ch in window {
+            buf.push(ch);
+        }
+        let hash = Sha256::digest(buf.as_bytes());
+        let val = u64::from_be_bytes(hash[..8].try_into().unwrap());
+        set.insert(val);
+    }
+    set.into_iter().collect()
+}
+
+pub fn ngram4_hashes_hex(normalized: &str) -> Vec<String> {
+    ngram4_hashes_u64(normalized)
+        .into_iter()
+        .map(|v| format!("{v:016x}"))
+        .collect()
+}
+
 /// Builds the signature for exactly one normalized text version.
-/// Deletion hashes exist only for strings of at least 8 Unicode scalars.
+/// Deletion hashes exist for strings of at least 8 Unicode scalars;
+/// 4-gram shingle hashes exist for strings of at least 4 Unicode scalars.
 pub fn make_signature(text: &str) -> VoiceSignature {
     let normalized = normalize(text);
     let chars: Vec<char> = normalized.chars().collect();
@@ -88,5 +134,6 @@ pub fn make_signature(text: &str) -> VoiceSignature {
         digest: digest_normalized(&normalized),
         length,
         deletions: deletions.into_iter().collect(),
+        ngrams: ngram4_hashes_hex(&normalized),
     }
 }

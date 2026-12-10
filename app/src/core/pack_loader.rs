@@ -30,7 +30,7 @@ impl fmt::Display for PackValidationError {
             Self::ReadFailed(d) => write!(f, "读取提取包失败：{d}"),
             Self::InvalidJson(d) => write!(f, "player-index.json 格式错误：{d}"),
             Self::UnsupportedVersion(v) => {
-                write!(f, "不支持的 player-index.json 版本：{v}（需要 1）")
+                write!(f, "不支持的 player-index.json 版本：{v}（需要 1 或 2）")
             }
             Self::InvalidEntry { index, message } => {
                 write!(f, "player-index.json 第 {} 个条目无效：{message}", index + 1)
@@ -73,7 +73,7 @@ pub fn load_voice_pack(root: &Path) -> Result<VoicePack, PackValidationError> {
     let index: PlayerIndex = serde_json::from_slice(&data)
         .map_err(|e| PackValidationError::InvalidJson(e.to_string()))?;
 
-    if index.version != 1 {
+    if index.version != 1 && index.version != 2 {
         return Err(PackValidationError::UnsupportedVersion(index.version));
     }
 
@@ -129,6 +129,19 @@ pub fn load_voice_pack(root: &Path) -> Result<VoicePack, PackValidationError> {
                 if !unique_deletions.insert(deletion.as_str()) {
                     return Err(fail(format!(
                         "signatures[{sig_index}].deletions 未去重"
+                    )));
+                }
+            }
+            let mut unique_ngrams = HashSet::with_capacity(sig.ngrams.len());
+            for gram in &sig.ngrams {
+                if !text_normalizer::is_lowercase_hex16(gram) {
+                    return Err(fail(format!(
+                        "signatures[{sig_index}].ngrams 含非法的 16 位小写十六进制"
+                    )));
+                }
+                if !unique_ngrams.insert(gram.as_str()) {
+                    return Err(fail(format!(
+                        "signatures[{sig_index}].ngrams 未去重"
                     )));
                 }
             }

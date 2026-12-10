@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, Rounding, Stroke, TextureHandle, TextureOptions, Vec2};
 
 use crate::audio::VoiceAudioPlayer;
-use crate::core::crop_geometry::{self, NormalizedRect, RectF};
+use crate::core::crop_geometry::{self, NormalizedRect, RectF, SubtitlePreset};
+use crate::core::image_preprocess;
 use crate::core::pack_loader;
 use crate::core::pack_model::VoicePack;
 use crate::core::subtitle_extractor::{self, SubtitleMatchKind, SubtitleResolution};
@@ -53,6 +54,7 @@ struct SharedState {
     preview_size: Option<(u32, u32)>,
     has_preview: bool,
     is_preview_loading: bool,
+    preset: SubtitlePreset,
     selection: Option<NormalizedRect>,
 
     is_running: bool,
@@ -80,6 +82,7 @@ impl Default for SharedState {
             preview_size: None,
             has_preview: false,
             is_preview_loading: false,
+            preset: SubtitlePreset::GenshinPc,
             selection: None,
 
             is_running: false,
@@ -367,12 +370,21 @@ impl WorkshopApp {
             s.is_preview_loading = false;
             match res {
                 Ok(frame) => {
+                    let img_w = frame.image.width;
+                    let img_h = frame.image.height;
                     s.selected_window = Some(frame.window);
-                    s.preview_size = Some((frame.image.width, frame.image.height));
+                    s.preview_size = Some((img_w, img_h));
                     s.pending_preview = Some(frame.image);
                     s.has_preview = true;
                     s.permission_needed = false;
-                    s.status_text = "预览已更新。请在截图上拖动，框选字幕区域。".to_string();
+                    if s.preset != SubtitlePreset::Manual {
+                        s.selection = s.preset.normalized_rect(img_w, img_h);
+                        s.status_text =
+                            "预览已更新，已自动定位原神字幕区域。可直接点“开始播放”，也可手动拖动微调。"
+                                .to_string();
+                    } else {
+                        s.status_text = "预览已更新。请在截图上拖动，框选字幕区域。".to_string();
+                    }
                     s.status_kind = StatusKind::Idle;
                 }
                 Err(err) => {
@@ -392,6 +404,25 @@ impl WorkshopApp {
         });
     }
 
+    fn apply_preset(&mut self, preset: SubtitlePreset) {
+        let was_running = self.shared.lock().unwrap().is_running;
+        if was_running {
+            self.stop_with_reason(Some("已停止：字幕区域预设已切换"), StatusKind::Idle);
+        }
+        let mut s = self.shared.lock().unwrap();
+        s.preset = preset;
+        if let Some((w, h)) = s.preview_size {
+            s.selection = preset.normalized_rect(w, h);
+        }
+        let label = match preset {
+            SubtitlePreset::GenshinPc => "PC 键鼠自动字幕区域",
+            SubtitlePreset::GenshinGamepad => "手柄模式自动字幕区域",
+            SubtitlePreset::Manual => "手动框选",
+        };
+        s.status_text = format!("已切换为「{label}」。点击“开始播放”即可使用。");
+        s.status_kind = StatusKind::Idle;
+    }
+
     fn update_selection(&mut self, new_selection: Option<NormalizedRect>) {
         let was_running = self.shared.lock().unwrap().is_running;
         if was_running {
@@ -399,8 +430,9 @@ impl WorkshopApp {
         }
         let mut s = self.shared.lock().unwrap();
         s.selection = new_selection;
+        s.preset = SubtitlePreset::Manual;
         if new_selection.is_some() {
-            s.status_text = "字幕区域已更新。点击“开始播放”后开始实时识别。".to_string();
+            s.status_text = "已使用手动框选字幕区域。点击“开始播放”后开始实时识别。".to_string();
         } else {
             s.status_text = "已清除字幕框选。".to_string();
         }
@@ -623,14 +655,15 @@ fn run_capture_loop(
                         continue;
                     }
                 } else {
-                    let ocr_lines = match platform::recognize_image(
+                    let recognized = recognize_with_white_enhancement(
                         &cropped.rgba,
                         cropped.width,
                         cropped.height,
                         is_bgra,
-                        1,
-                    ) {
-                        Ok(lines) => lines,
+                        &pack,
+                    );
+                    let (ocr_preview, has_text, resolution) = match recognized {
+                        Ok(res) => res,
                         Err(err) => {
                             if !is_active() {
                                 break;
@@ -643,7 +676,7 @@ fn run_capture_loop(
                                 audio.stop();
                                 s.last_matched_file.clear();
                                 s.status_text =
-                                    "字幕连续 3 帧缺失，已停止并重置；同一句再次稳定出现时会重新播放。"
+                                    "字幕已消失，已停止并重置；同一句再次出现时会重新播放。"
                                         .to_string();
                                 s.status_kind = StatusKind::Working;
                             } else {
@@ -658,19 +691,6 @@ fn run_capture_loop(
                     if !is_active() {
                         break;
                     }
-
-                    let texts: Vec<String> = ocr_lines
-                        .into_iter()
-                        .map(|l| l.text)
-                        .filter(|t| !t.is_empty())
-                        .collect();
-                    let has_text = !texts.is_empty();
-                    let ocr_preview = if !has_text {
-                        "（未识别到文字）".to_string()
-                    } else {
-                        texts.join(" / ")
-                    };
-                    let resolution = subtitle_extractor::resolve_subtitle(&texts, &pack);
                     last_frame_hash = Some(frame_sig);
                     last_resolution = Some((ocr_preview.clone(), has_text, resolution.clone()));
                     (ocr_preview, has_text, resolution)
@@ -855,6 +875,65 @@ fn run_capture_loop(
     audio.stop();
 }
 
+/// Runs OCR first on the white-on-scene enhanced (black-on-white 2x padded)
+/// bitmap for maximum accuracy on bright game backgrounds, and falls back to
+/// the original cropped image when enhanced OCR does not yield a match.
+fn recognize_with_white_enhancement(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    is_bgra: bool,
+    pack: &VoicePack,
+) -> Result<(String, bool, SubtitleResolution), String> {
+    let mut enhanced_fallback: Option<(String, bool, SubtitleResolution)> = None;
+
+    if let Some((enh_pixels, enh_w, enh_h)) =
+        image_preprocess::enhance_white_subtitle(pixels, width, height, is_bgra)
+    {
+        if let Ok(lines) = platform::recognize_image(&enh_pixels, enh_w, enh_h, is_bgra, 1) {
+            let texts: Vec<String> = lines
+                .into_iter()
+                .map(|l| l.text)
+                .filter(|t| !t.is_empty())
+                .collect();
+            let has_text = !texts.is_empty();
+            let preview = if !has_text {
+                "（未识别到文字）".to_string()
+            } else {
+                texts.join(" / ")
+            };
+            let res = subtitle_extractor::resolve_subtitle(&texts, pack);
+            if matches!(res, SubtitleResolution::Matched(_)) {
+                return Ok((preview, has_text, res));
+            }
+            enhanced_fallback = Some((preview, has_text, res));
+        }
+    }
+
+    // Fallback to original cropped image (covers non-white subtitles or edge cases).
+    let raw_lines = platform::recognize_image(pixels, width, height, is_bgra, 1)?;
+    let raw_texts: Vec<String> = raw_lines
+        .into_iter()
+        .map(|l| l.text)
+        .filter(|t| !t.is_empty())
+        .collect();
+    let raw_has_text = !raw_texts.is_empty();
+    let raw_preview = if !raw_has_text {
+        "（未识别到文字）".to_string()
+    } else {
+        raw_texts.join(" / ")
+    };
+    let raw_res = subtitle_extractor::resolve_subtitle(&raw_texts, pack);
+    if matches!(raw_res, SubtitleResolution::Matched(_)) || raw_has_text {
+        return Ok((raw_preview, raw_has_text, raw_res));
+    }
+
+    if let Some(prev) = enhanced_fallback {
+        return Ok(prev);
+    }
+    Ok((raw_preview, raw_has_text, raw_res))
+}
+
 fn hash_pixels_fnv1a(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for chunk in bytes.chunks_exact(8) {
@@ -900,6 +979,7 @@ impl eframe::App for WorkshopApp {
                 preview_size: s.preview_size,
                 has_preview: s.has_preview,
                 is_preview_loading: s.is_preview_loading,
+                preset: s.preset,
                 selection: s.selection,
                 is_running: s.is_running,
                 status_text: s.status_text.clone(),
@@ -916,6 +996,7 @@ impl eframe::App for WorkshopApp {
         let mut want_open_settings = false;
         let mut want_refresh_preview = false;
         let mut want_clear_selection = false;
+        let mut want_preset: Option<SubtitlePreset> = None;
         let mut want_start = false;
         let mut want_stop = false;
         let mut picked_window: Option<ShareableWindow> = None;
@@ -1061,7 +1142,7 @@ impl eframe::App for WorkshopApp {
                 // 3. Preview & selection card
                 section_card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong("3. 字幕框选");
+                        ui.strong("3. 字幕区域（已自动定位，可免框选）");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.small(
                                 egui::RichText::new(snapshot.selection_summary())
@@ -1069,6 +1150,26 @@ impl eframe::App for WorkshopApp {
                                     .weak(),
                             );
                         });
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        let pc_btn = egui::SelectableLabel::new(
+                            snapshot.preset == SubtitlePreset::GenshinPc,
+                            "自动定位（PC 键鼠）",
+                        );
+                        if ui.add_enabled(!snapshot.is_running, pc_btn).clicked() {
+                            want_preset = Some(SubtitlePreset::GenshinPc);
+                        }
+                        let gp_btn = egui::SelectableLabel::new(
+                            snapshot.preset == SubtitlePreset::GenshinGamepad,
+                            "自动定位（手柄）",
+                        );
+                        if ui.add_enabled(!snapshot.is_running, gp_btn).clicked() {
+                            want_preset = Some(SubtitlePreset::GenshinGamepad);
+                        }
+                        if snapshot.preset == SubtitlePreset::Manual {
+                            ui.weak("当前：手动框选");
+                        }
                     });
 
                     let preview_height = if self.preview_texture.is_some() {
@@ -1397,6 +1498,9 @@ impl eframe::App for WorkshopApp {
         if want_clear_selection {
             self.update_selection(None);
         }
+        if let Some(preset) = want_preset {
+            self.apply_preset(preset);
+        }
         if let Some(norm) = new_selection {
             self.update_selection(Some(norm));
         }
@@ -1438,6 +1542,7 @@ struct UiSnapshot {
     preview_size: Option<(u32, u32)>,
     has_preview: bool,
     is_preview_loading: bool,
+    preset: SubtitlePreset,
     selection: Option<NormalizedRect>,
     is_running: bool,
     status_text: String,
