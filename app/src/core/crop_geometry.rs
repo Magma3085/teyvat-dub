@@ -141,12 +141,14 @@ pub fn view_rect_from_normalized(
 /// manually draw a selection box for standard Genshin Impact layouts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubtitlePreset {
-    /// Standard PC keyboard/mouse UI (measured on 16:9 game frame):
-    /// covers 1-3 lines of white dialogue text while excluding the speaker
-    /// line above, the diamond continue prompt below, and the UID watermark.
-    GenshinPc,
-    /// Gamepad/controller UI layout (adjustable once gamepad screenshot is measured).
-    GenshinGamepad,
+    /// Unified automatic preset covering both PC keyboard/mouse (y=0.845..0.935)
+    /// and Gamepad (y=0.819..0.910) dialogue areas in one box (x=0.13..0.85,
+    /// y=0.810..0.935), while physically excluding:
+    /// - speaker + NPC title above (y <= 0.806)
+    /// - bottom-right gamepad prompts `X 自动 / A 确认` (x >= 0.86)
+    /// - bottom-right `UID: xxxxx` watermark (x >= 0.88, y >= 0.97)
+    /// - bottom continue diamond (y >= 0.94..0.97)
+    GenshinAuto,
     /// User dragged a custom rectangle on the preview.
     Manual,
 }
@@ -157,8 +159,7 @@ impl SubtitlePreset {
     /// capture is slightly taller than 16:9.
     pub fn normalized_rect(self, image_width: u32, image_height: u32) -> Option<NormalizedRect> {
         let (rel_x, rel_y, rel_w, rel_h) = match self {
-            Self::GenshinPc => (0.13, 0.835, 0.74, 0.115),
-            Self::GenshinGamepad => (0.13, 0.805, 0.74, 0.125),
+            Self::GenshinAuto => (0.13, 0.810, 0.72, 0.125),
             Self::Manual => return None,
         };
 

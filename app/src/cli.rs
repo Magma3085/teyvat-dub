@@ -418,6 +418,34 @@ fn test_matching(ctx: &mut TestContext, workspace: &Path) {
             matches(&heavy_ocr_noise, &id_long, SubtitleMatchKind::Fuzzy),
             "长句多处漏字+错字通过 4-gram 片段哈希稳定命中",
         );
+
+        let with_uid_and_buttons = subtitle_extractor::resolve_subtitle(
+            &[
+                "自动".to_string(),
+                "科什金".to_string(),
+                "「熔炉石窖」老板".to_string(),
+                "哼哼，据说是一位带着兜帽又一头白发的神秘女士…难道不是萨杜诺娃请来刺杀阿尔维斯大公的刺客吗。".to_string(),
+                "X 自动 A 确认".to_string(),
+                "UID: 113518100".to_string(),
+            ],
+            &ext_pack,
+        );
+        ctx.expect(
+            matches(&with_uid_and_buttons, &id_long, SubtitleMatchKind::Exact),
+            "自动忽略 UID、自动/确认按钮并剥离说话人+称号后精确匹配",
+        );
+
+        let sanitized_only_ui = subtitle_extractor::sanitize_ocr_lines(&[
+            "UID: 113518100".to_string(),
+            "X 自动".to_string(),
+            "A 确认".to_string(),
+            "自动 回顾 隐藏".to_string(),
+            "LS".to_string(),
+        ]);
+        ctx.expect(
+            sanitized_only_ui.is_empty(),
+            "纯 UID 与手柄/键鼠按钮行被全部过滤",
+        );
     } else {
         ctx.fail("扩展容错测试准备失败");
     }
@@ -767,10 +795,12 @@ fn test_geometry(ctx: &mut TestContext) {
         "非有限浮点输入被安全归零",
     );
 
-    let pc_auto = SubtitlePreset::GenshinPc.normalized_rect(1920, 1080);
+    let auto_box = SubtitlePreset::GenshinAuto.normalized_rect(1920, 1080);
     ctx.expect(
-        pc_auto.map(|r| r.is_usable(0.01) && r.y > 0.80 && r.y + r.height < 0.96).unwrap_or(false),
-        "PC 自动字幕预设覆盖白字对白且避开说话人与底部菱形",
+        auto_box
+            .map(|r| r.is_usable(0.01) && r.x + r.width <= 0.86 && r.y >= 0.805 && r.y + r.height <= 0.94)
+            .unwrap_or(false),
+        "统一自动字幕预设同时覆盖 PC 键鼠与手柄正文并避开 UID/按钮/说话人",
     );
 }
 

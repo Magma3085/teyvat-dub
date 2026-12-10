@@ -6,6 +6,135 @@ use crate::core::text_normalizer;
 const SPEAKER_DELIMITERS: [char; 5] = ['：', ':', '﹕', ';', '；'];
 const SENTENCE_TERMINATORS: [char; 6] = ['。', '！', '？', '!', '?', '…'];
 
+const UI_CONTROL_WORDS: &[&str] = &[
+    "自动", "播放中", "回顾", "对话回顾", "隐藏", "跳过", "确认", "继续", "取消", "快进", "静音",
+    "暂停", "auto", "skip", "play", "confirm", "cancel", "review", "hide",
+];
+
+const UI_KEY_TOKENS: &[&str] = &[
+    "a", "b", "x", "y", "f", "l", "r", "ls", "rs", "lb", "rb", "lt", "rt", "l1", "l2", "l3",
+    "r1", "r2", "r3", "esc", "tab", "space", "enter", "menu", "view", "options", "share",
+];
+
+/// Strips Genshin Impact HUD/UI noise from raw OCR lines before display or
+/// matching:
+/// - `UID: 123456789` watermarks (full line or inline suffix);
+/// - Dialogue control prompts such as `自动`, `回顾`, `隐藏`, `X 自动`,
+///   `A 确认`, `X 自动 A 确认`, `LS`, etc.
+pub fn sanitize_ocr_lines(lines: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(lines.len());
+    for line in lines {
+        let stripped = strip_uid_segments(line);
+        let trimmed = stripped.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_ui_control_line(trimmed) {
+            continue;
+        }
+        out.push(trimmed.to_string());
+    }
+    out
+}
+
+fn strip_uid_segments(line: &str) -> String {
+    let lower = line.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    let mut keep = String::with_capacity(line.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if i + 3 <= bytes.len() && &bytes[i..i + 3] == b"uid" {
+            let mut j = i + 3;
+            while j < bytes.len() {
+                let ch = lower[j..].chars().next().unwrap();
+                if ch.is_whitespace() || matches!(ch, ':' | '：' | '﹕' | '-' | '_' | '.') {
+                    j += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            let digits_start = j;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j - digits_start >= 5 {
+                // Skip the entire `UID: 123456789` token.
+                i = j;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        keep.push(ch);
+        i += ch.len_utf8();
+    }
+    keep
+}
+
+fn is_ui_control_line(line: &str) -> bool {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.is_empty() {
+        return true;
+    }
+
+    let mut saw_control_word = false;
+    for token in &tokens {
+        let norm = text_normalizer::normalize(token);
+        if norm.is_empty() {
+            continue;
+        }
+        if UI_CONTROL_WORDS.contains(&norm.as_str()) {
+            saw_control_word = true;
+            continue;
+        }
+        if UI_KEY_TOKENS.contains(&norm.as_str()) {
+            continue;
+        }
+        // Handle glued key+word tokens like "X自动", "A确认", "LS静音".
+        if is_glued_ui_control(&norm) {
+            saw_control_word = true;
+            continue;
+        }
+        // Any non-UI substantive word means this line carries real content.
+        return false;
+    }
+
+    if saw_control_word {
+        return true;
+    }
+
+    // Also drop lines consisting exclusively of button labels like "LS" / "X A".
+    let full_norm = text_normalizer::normalize(line);
+    if full_norm.is_empty() {
+        return true;
+    }
+    tokens.iter().all(|t| {
+        let n = text_normalizer::normalize(t);
+        n.is_empty() || UI_KEY_TOKENS.contains(&n.as_str())
+    })
+}
+
+fn is_glued_ui_control(norm: &str) -> bool {
+    let mut remaining = norm;
+    let mut matched_word = false;
+    while !remaining.is_empty() {
+        if let Some(word) = UI_CONTROL_WORDS
+            .iter()
+            .find(|&&w| remaining.starts_with(w))
+        {
+            remaining = &remaining[word.len()..];
+            matched_word = true;
+            continue;
+        }
+        if let Some(key) = UI_KEY_TOKENS.iter().find(|&&k| remaining.starts_with(k)) {
+            remaining = &remaining[key.len()..];
+            continue;
+        }
+        return false;
+    }
+    matched_word
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SubtitleCandidate {
     pub text: String,
@@ -13,11 +142,8 @@ pub struct SubtitleCandidate {
 }
 
 pub fn candidates_from_lines(lines: &[String]) -> Vec<SubtitleCandidate> {
-    let cleaned: Vec<&str> = lines
-        .iter()
-        .map(|s| s.trim())
-        .filter(|s| !s.is_empty())
-        .collect();
+    let sanitized = sanitize_ocr_lines(lines);
+    let cleaned: Vec<&str> = sanitized.iter().map(|s| s.as_str()).collect();
     if cleaned.is_empty() {
         return Vec::new();
     }
@@ -118,6 +244,25 @@ fn collect_line_variants(lines: &[&str], out: &mut Vec<String>) {
             && !rest_normalized.is_empty()
             && !contains_sentence_terminator(first);
         if separate_speaker {
+            out.push(rest);
+        }
+    }
+
+    // Genshin NPCs often have a 2-line header: speaker name + title
+    // (e.g. "莎别夏" / "「熔炉石窖」老板" / dialogue body).
+    if lines.len() >= 3 {
+        let l0_norm = text_normalizer::normalize(lines[0]);
+        let l1_norm = text_normalizer::normalize(lines[1]);
+        let rest = lines[2..].join("\n");
+        let rest_norm = text_normalizer::normalize(&rest);
+        let header_looks_like_speaker_and_title = !l0_norm.is_empty()
+            && !l1_norm.is_empty()
+            && text_normalizer::scalar_count(&l0_norm) <= 16
+            && text_normalizer::scalar_count(&l1_norm) <= 18
+            && !contains_sentence_terminator(lines[0])
+            && !contains_sentence_terminator(lines[1])
+            && !rest_norm.is_empty();
+        if header_looks_like_speaker_and_title {
             out.push(rest);
         }
     }

@@ -82,7 +82,7 @@ impl Default for SharedState {
             preview_size: None,
             has_preview: false,
             is_preview_loading: false,
-            preset: SubtitlePreset::GenshinPc,
+            preset: SubtitlePreset::GenshinAuto,
             selection: None,
 
             is_running: false,
@@ -415,8 +415,7 @@ impl WorkshopApp {
             s.selection = preset.normalized_rect(w, h);
         }
         let label = match preset {
-            SubtitlePreset::GenshinPc => "PC 键鼠自动字幕区域",
-            SubtitlePreset::GenshinGamepad => "手柄模式自动字幕区域",
+            SubtitlePreset::GenshinAuto => "自动字幕区域（兼容 PC 键鼠与手柄）",
             SubtitlePreset::Manual => "手动框选",
         };
         s.status_text = format!("已切换为「{label}」。点击“开始播放”即可使用。");
@@ -891,11 +890,8 @@ fn recognize_with_white_enhancement(
         image_preprocess::enhance_white_subtitle(pixels, width, height, is_bgra)
     {
         if let Ok(lines) = platform::recognize_image(&enh_pixels, enh_w, enh_h, is_bgra, 1) {
-            let texts: Vec<String> = lines
-                .into_iter()
-                .map(|l| l.text)
-                .filter(|t| !t.is_empty())
-                .collect();
+            let raw_texts: Vec<String> = lines.into_iter().map(|l| l.text).collect();
+            let texts = subtitle_extractor::sanitize_ocr_lines(&raw_texts);
             let has_text = !texts.is_empty();
             let preview = if !has_text {
                 "（未识别到文字）".to_string()
@@ -912,11 +908,8 @@ fn recognize_with_white_enhancement(
 
     // Fallback to original cropped image (covers non-white subtitles or edge cases).
     let raw_lines = platform::recognize_image(pixels, width, height, is_bgra, 1)?;
-    let raw_texts: Vec<String> = raw_lines
-        .into_iter()
-        .map(|l| l.text)
-        .filter(|t| !t.is_empty())
-        .collect();
+    let raw_collected: Vec<String> = raw_lines.into_iter().map(|l| l.text).collect();
+    let raw_texts = subtitle_extractor::sanitize_ocr_lines(&raw_collected);
     let raw_has_text = !raw_texts.is_empty();
     let raw_preview = if !raw_has_text {
         "（未识别到文字）".to_string()
@@ -1153,22 +1146,17 @@ impl eframe::App for WorkshopApp {
                     });
 
                     ui.horizontal_wrapped(|ui| {
-                        let pc_btn = egui::SelectableLabel::new(
-                            snapshot.preset == SubtitlePreset::GenshinPc,
-                            "自动定位（PC 键鼠）",
+                        let auto_btn = egui::SelectableLabel::new(
+                            snapshot.preset == SubtitlePreset::GenshinAuto,
+                            "自动定位（兼容 PC 键鼠 & 手柄）",
                         );
-                        if ui.add_enabled(!snapshot.is_running, pc_btn).clicked() {
-                            want_preset = Some(SubtitlePreset::GenshinPc);
-                        }
-                        let gp_btn = egui::SelectableLabel::new(
-                            snapshot.preset == SubtitlePreset::GenshinGamepad,
-                            "自动定位（手柄）",
-                        );
-                        if ui.add_enabled(!snapshot.is_running, gp_btn).clicked() {
-                            want_preset = Some(SubtitlePreset::GenshinGamepad);
+                        if ui.add_enabled(!snapshot.is_running, auto_btn).clicked() {
+                            want_preset = Some(SubtitlePreset::GenshinAuto);
                         }
                         if snapshot.preset == SubtitlePreset::Manual {
-                            ui.weak("当前：手动框选");
+                            ui.weak("当前：手动框选（点击左侧可恢复自动定位）");
+                        } else {
+                            ui.weak("也可直接在下方预览图拖动微调");
                         }
                     });
 
