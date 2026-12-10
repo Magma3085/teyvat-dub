@@ -17,7 +17,8 @@ jobs:
         run: chmod +x build.sh && ./build.sh
       - name: Self-test
         working-directory: app
-        run: "./dist/提瓦特伴音.app/Contents/MacOS/teyvat-dub" --self-test
+        run: |
+          "./dist/提瓦特伴音.app/Contents/MacOS/teyvat-dub" --self-test
       - name: Package macOS zip
         working-directory: app/dist
         run: ditto -c -k --sequesterRsrc --keepParent "提瓦特伴音.app" "teyvat-dub-macos-arm64.zip"
