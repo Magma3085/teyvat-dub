@@ -1,0 +1,1369 @@
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, Rounding, Stroke, TextureHandle, TextureOptions, Vec2};
+
+use crate::audio::VoiceAudioPlayer;
+use crate::core::crop_geometry::{self, NormalizedRect, RectF};
+use crate::core::pack_loader;
+use crate::core::pack_model::VoicePack;
+use crate::core::subtitle_extractor::{self, SubtitleMatchKind, SubtitleResolution};
+use crate::core::voice_gate::{VoiceGate, VoiceGateAction};
+use crate::platform::{self, CapturedImage, ShareableWindow};
+
+const CAPTURE_INTERVAL: Duration = Duration::from_millis(350);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum StatusKind {
+    Idle,
+    Working,
+    Playing,
+    Warning,
+    Error,
+}
+
+impl StatusKind {
+    fn color(self) -> Color32 {
+        match self {
+            Self::Idle => Color32::from_rgb(130, 138, 148),
+            Self::Working => Color32::from_rgb(56, 132, 244),
+            Self::Playing => Color32::from_rgb(46, 174, 96),
+            Self::Warning => Color32::from_rgb(230, 148, 36),
+            Self::Error => Color32::from_rgb(220, 68, 68),
+        }
+    }
+}
+
+struct SharedState {
+    pack: Option<Arc<VoicePack>>,
+    pack_path: String,
+    package_status: String,
+    is_loading_pack: bool,
+
+    windows: Vec<ShareableWindow>,
+    show_window_picker: bool,
+    is_fetching_windows: bool,
+    selected_window: Option<ShareableWindow>,
+
+    pending_preview: Option<CapturedImage>,
+    preview_size: Option<(u32, u32)>,
+    has_preview: bool,
+    is_preview_loading: bool,
+    selection: Option<NormalizedRect>,
+
+    is_running: bool,
+    status_text: String,
+    status_kind: StatusKind,
+    last_ocr_text: String,
+    last_matched_file: String,
+    permission_needed: bool,
+}
+
+impl Default for SharedState {
+    fn default() -> Self {
+        Self {
+            pack: None,
+            pack_path: String::new(),
+            package_status: "尚未选择提取包".to_string(),
+            is_loading_pack: false,
+
+            windows: Vec::new(),
+            show_window_picker: false,
+            is_fetching_windows: false,
+            selected_window: None,
+
+            pending_preview: None,
+            preview_size: None,
+            has_preview: false,
+            is_preview_loading: false,
+            selection: None,
+
+            is_running: false,
+            status_text: "请选择提取包，再选择游戏或浏览器窗口。".to_string(),
+            status_kind: StatusKind::Idle,
+            last_ocr_text: String::new(),
+            last_matched_file: String::new(),
+            permission_needed: false,
+        }
+    }
+}
+
+pub fn run_gui() -> Result<(), eframe::Error> {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("提瓦特伴音 · teyvat-dub")
+            .with_inner_size([840.0, 780.0])
+            .with_min_inner_size([700.0, 620.0]),
+        ..Default::default()
+    };
+
+    eframe::run_native(
+        "提瓦特伴音",
+        options,
+        Box::new(|cc| {
+            install_cjk_fonts(&cc.egui_ctx);
+            Ok(Box::new(WorkshopApp::new(cc.egui_ctx.clone())))
+        }),
+    )
+}
+
+fn install_cjk_fonts(ctx: &egui::Context) {
+    let candidates: &[&str] = if cfg!(target_os = "macos") {
+        &[
+            "/System/Library/Fonts/PingFang.ttc",
+            "/System/Library/Fonts/Hiragino Sans GB.ttc",
+            "/System/Library/Fonts/STHeiti Medium.ttc",
+            "/System/Library/Fonts/STHeiti Light.ttc",
+            "/System/Library/Fonts/Supplemental/Songti.ttc",
+        ]
+    } else if cfg!(target_os = "windows") {
+        &[
+            r"C:\Windows\Fonts\msyh.ttc",
+            r"C:\Windows\Fonts\msyh.ttf",
+            r"C:\Windows\Fonts\simhei.ttf",
+            r"C:\Windows\Fonts\simsun.ttc",
+        ]
+    } else {
+        &[
+            "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc",
+            "/usr/share/fonts/truetype/wqy/wqy-microhei.ttc",
+        ]
+    };
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut fonts = egui::FontDefinitions::default();
+            fonts.font_data.insert(
+                "system_cjk".to_owned(),
+                egui::FontData::from_owned(bytes),
+            );
+            fonts
+                .families
+                .entry(egui::FontFamily::Proportional)
+                .or_default()
+                .insert(0, "system_cjk".to_owned());
+            fonts
+                .families
+                .entry(egui::FontFamily::Monospace)
+                .or_default()
+                .push("system_cjk".to_owned());
+            ctx.set_fonts(fonts);
+            return;
+        }
+    }
+}
+
+struct WorkshopApp {
+    ctx: egui::Context,
+    shared: Arc<Mutex<SharedState>>,
+    run_generation: Arc<AtomicU64>,
+    preview_generation: Arc<AtomicU64>,
+    pack_generation: Arc<AtomicU64>,
+    stop_flag: Arc<AtomicBool>,
+
+    preview_texture: Option<TextureHandle>,
+    drag_start: Option<Pos2>,
+    drag_current: Option<Pos2>,
+}
+
+impl WorkshopApp {
+    fn new(ctx: egui::Context) -> Self {
+        Self {
+            ctx,
+            shared: Arc::new(Mutex::new(SharedState::default())),
+            run_generation: Arc::new(AtomicU64::new(0)),
+            preview_generation: Arc::new(AtomicU64::new(0)),
+            pack_generation: Arc::new(AtomicU64::new(0)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            preview_texture: None,
+            drag_start: None,
+            drag_current: None,
+        }
+    }
+
+    fn choose_package(&mut self) {
+        let Some(folder) = rfd::FileDialog::new()
+            .set_title("选择已解压的配音包根目录（含 player-index.json）")
+            .pick_folder()
+        else {
+            return;
+        };
+
+        self.stop_with_reason(Some("已停止：正在更换提取包"), StatusKind::Idle);
+
+        let gen = self.pack_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.pack = None;
+            s.pack_path = folder.display().to_string();
+            s.package_status = "正在校验提取包…".to_string();
+            s.is_loading_pack = true;
+            s.status_text = "正在读取并校验 player-index.json…".to_string();
+            s.status_kind = StatusKind::Working;
+        }
+
+        let shared = Arc::clone(&self.shared);
+        let pack_gen = Arc::clone(&self.pack_generation);
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let result = pack_loader::load_voice_pack(&folder);
+            if pack_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let mut s = shared.lock().unwrap();
+            s.is_loading_pack = false;
+            match result {
+                Ok(loaded) => {
+                    let count = loaded.entries.len();
+                    let sigs = loaded.signature_count();
+                    s.pack = Some(Arc::new(loaded));
+                    s.package_status = format!("已加载 {count} 个条目 / {sigs} 个签名");
+                    if s.selected_window.is_none() {
+                        s.status_text = "提取包校验通过。请选择游戏或浏览器窗口。".to_string();
+                    } else if !s.selection.map(|r| r.is_usable(0.01)).unwrap_or(false) {
+                        s.status_text = "提取包校验通过。请在预览上框选字幕区域。".to_string();
+                    } else {
+                        s.status_text = "提取包校验通过。点击“开始播放”即可使用。".to_string();
+                    }
+                    s.status_kind = StatusKind::Idle;
+                }
+                Err(err) => {
+                    s.pack = None;
+                    s.package_status = err.to_string();
+                    s.status_text = err.to_string();
+                    s.status_kind = StatusKind::Error;
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn refresh_windows(&mut self) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.is_fetching_windows {
+                return;
+            }
+            if !platform::preflight_permission() {
+                s.windows.clear();
+                s.permission_needed = true;
+                s.status_text = platform::CaptureError::PermissionDenied.to_string();
+                s.status_kind = StatusKind::Warning;
+                return;
+            }
+            s.is_fetching_windows = true;
+            s.status_text = "正在列出可见窗口…".to_string();
+            s.status_kind = StatusKind::Working;
+        }
+
+        let shared = Arc::clone(&self.shared);
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let res = platform::list_windows();
+            let mut s = shared.lock().unwrap();
+            s.is_fetching_windows = false;
+            match res {
+                Ok(list) => {
+                    let count = list.len();
+                    s.windows = list;
+                    s.permission_needed = false;
+                    s.show_window_picker = true;
+                    s.status_text = format!("找到 {count} 个可见窗口，请选择游戏或浏览器窗口。");
+                    s.status_kind = StatusKind::Idle;
+                }
+                Err(err) => {
+                    s.windows.clear();
+                    if err.is_permission_denied() {
+                        s.permission_needed = true;
+                        s.status_kind = StatusKind::Warning;
+                    } else {
+                        s.status_kind = StatusKind::Error;
+                    }
+                    s.status_text = err.to_string();
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn request_permission(&mut self) {
+        let granted = platform::request_permission();
+        let ready = granted || platform::preflight_permission();
+        if ready {
+            {
+                let mut s = self.shared.lock().unwrap();
+                s.permission_needed = false;
+                s.status_text = "屏幕录制权限已就绪，正在重新列出窗口…".to_string();
+                s.status_kind = StatusKind::Working;
+            }
+            self.refresh_windows();
+        } else {
+            let mut s = self.shared.lock().unwrap();
+            s.permission_needed = true;
+            s.status_text =
+                "尚未授权屏幕录制。请在系统设置中允许“提瓦特伴音”，然后重新启动应用再试。"
+                    .to_string();
+            s.status_kind = StatusKind::Warning;
+        }
+    }
+
+    fn select_window(&mut self, window: ShareableWindow) {
+        self.stop_with_reason(Some("已停止：已切换游戏窗口"), StatusKind::Idle);
+        self.preview_texture = None;
+        self.drag_start = None;
+        self.drag_current = None;
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.show_window_picker = false;
+            s.selected_window = Some(window);
+            s.pending_preview = None;
+            s.preview_size = None;
+            s.has_preview = false;
+            s.selection = None;
+            s.status_text = "正在截取窗口静态预览…".to_string();
+            s.status_kind = StatusKind::Working;
+        }
+        self.refresh_preview();
+    }
+
+    fn refresh_preview(&mut self) {
+        let window_id = {
+            let mut s = self.shared.lock().unwrap();
+            if s.is_running {
+                s.status_text = "运行中不能刷新预览，请先停止。".to_string();
+                s.status_kind = StatusKind::Warning;
+                return;
+            }
+            let Some(win_id) = s.selected_window.as_ref().map(|w| w.id) else {
+                s.status_text = "请先选择游戏窗口。".to_string();
+                s.status_kind = StatusKind::Warning;
+                return;
+            };
+            s.is_preview_loading = true;
+            s.status_text = "正在截取窗口静态预览…".to_string();
+            s.status_kind = StatusKind::Working;
+            win_id
+        };
+
+        let gen = self.preview_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let shared = Arc::clone(&self.shared);
+        let preview_gen = Arc::clone(&self.preview_generation);
+        let ctx = self.ctx.clone();
+
+        thread::spawn(move || {
+            let res = platform::capture_window(window_id);
+            if preview_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let mut s = shared.lock().unwrap();
+            if s.selected_window.as_ref().map(|w| w.id) != Some(window_id) {
+                return;
+            }
+            s.is_preview_loading = false;
+            match res {
+                Ok(frame) => {
+                    s.selected_window = Some(frame.window);
+                    s.preview_size = Some((frame.image.width, frame.image.height));
+                    s.pending_preview = Some(frame.image);
+                    s.has_preview = true;
+                    s.permission_needed = false;
+                    s.status_text = "预览已更新。请在截图上拖动，框选字幕区域。".to_string();
+                    s.status_kind = StatusKind::Idle;
+                }
+                Err(err) => {
+                    s.pending_preview = None;
+                    s.preview_size = None;
+                    s.has_preview = false;
+                    if err.is_permission_denied() {
+                        s.permission_needed = true;
+                        s.status_kind = StatusKind::Warning;
+                    } else {
+                        s.status_kind = StatusKind::Error;
+                    }
+                    s.status_text = err.to_string();
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn update_selection(&mut self, new_selection: Option<NormalizedRect>) {
+        let was_running = self.shared.lock().unwrap().is_running;
+        if was_running {
+            self.stop_with_reason(Some("已停止：字幕区域已更改"), StatusKind::Idle);
+        }
+        let mut s = self.shared.lock().unwrap();
+        s.selection = new_selection;
+        if new_selection.is_some() {
+            s.status_text = "字幕区域已更新。点击“开始播放”后按 350 ms 周期识别。".to_string();
+        } else {
+            s.status_text = "已清除字幕框选。".to_string();
+        }
+        s.status_kind = StatusKind::Idle;
+    }
+
+    fn start(&mut self) {
+        let (pack, window_id, selection) = {
+            let mut s = self.shared.lock().unwrap();
+            if s.is_running {
+                return;
+            }
+            let (Some(pack), Some(win_id)) =
+                (s.pack.clone(), s.selected_window.as_ref().map(|w| w.id))
+            else {
+                s.status_text = "请先选择提取包、游戏窗口和字幕区域。".to_string();
+                s.status_kind = StatusKind::Warning;
+                return;
+            };
+            if !s.has_preview {
+                s.status_text = "请先等待窗口预览完成并框选字幕区域。".to_string();
+                s.status_kind = StatusKind::Warning;
+                return;
+            }
+            let Some(sel) = s.selection else {
+                s.status_text = "请先框选字幕区域。".to_string();
+                s.status_kind = StatusKind::Warning;
+                return;
+            };
+            if !sel.is_usable(0.01) {
+                s.status_text = "字幕框选太小或为空，请重新框选。".to_string();
+                s.status_kind = StatusKind::Warning;
+                return;
+            }
+            if !platform::preflight_permission() {
+                s.permission_needed = true;
+                s.status_text = platform::CaptureError::PermissionDenied.to_string();
+                s.status_kind = StatusKind::Warning;
+                return;
+            }
+            s.is_running = true;
+            s.permission_needed = false;
+            s.last_matched_file.clear();
+            s.last_ocr_text.clear();
+            s.status_text =
+                "正在运行：每 350 ms 截取字幕区域，连续 2 帧确认后播放本地 MP3。".to_string();
+            s.status_kind = StatusKind::Working;
+            (pack, win_id, sel)
+        };
+
+        self.stop_flag.store(false, Ordering::SeqCst);
+        let token = self.run_generation.fetch_add(1, Ordering::SeqCst) + 1;
+
+        let shared = Arc::clone(&self.shared);
+        let run_gen = Arc::clone(&self.run_generation);
+        let stop_flag = Arc::clone(&self.stop_flag);
+        let ctx = self.ctx.clone();
+
+        thread::spawn(move || {
+            run_capture_loop(
+                token,
+                pack,
+                window_id,
+                selection,
+                shared,
+                run_gen,
+                stop_flag,
+                ctx,
+            );
+        });
+    }
+
+    fn stop_with_reason(&mut self, reason: Option<&str>, kind: StatusKind) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        self.run_generation.fetch_add(1, Ordering::SeqCst);
+        let mut s = self.shared.lock().unwrap();
+        s.is_running = false;
+        s.last_matched_file.clear();
+        if let Some(msg) = reason {
+            s.status_text = msg.to_string();
+            s.status_kind = kind;
+        }
+    }
+
+    fn sync_pending_texture(&mut self, ctx: &egui::Context) {
+        let pending = {
+            let mut s = self.shared.lock().unwrap();
+            if !s.has_preview {
+                self.preview_texture = None;
+            }
+            s.pending_preview.take()
+        };
+        if let Some(img) = pending {
+            let color_image = ColorImage::from_rgba_unmultiplied(
+                [img.width as usize, img.height as usize],
+                &img.rgba,
+            );
+            self.preview_texture = Some(ctx.load_texture(
+                "window-preview",
+                color_image,
+                TextureOptions::LINEAR,
+            ));
+        }
+    }
+}
+
+impl Drop for WorkshopApp {
+    fn drop(&mut self) {
+        self.stop_with_reason(None, StatusKind::Idle);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_capture_loop(
+    token: u64,
+    pack: Arc<VoicePack>,
+    window_id: u64,
+    selection: NormalizedRect,
+    shared: Arc<Mutex<SharedState>>,
+    run_gen: Arc<AtomicU64>,
+    stop_flag: Arc<AtomicBool>,
+    ctx: egui::Context,
+) {
+    let mut gate = VoiceGate::new();
+    let mut audio = VoiceAudioPlayer::new();
+
+    let is_active = || !stop_flag.load(Ordering::SeqCst) && run_gen.load(Ordering::SeqCst) == token;
+
+    let stop_with_error = |msg: String, is_perm: bool, audio: &mut VoiceAudioPlayer| {
+        audio.stop();
+        if run_gen.load(Ordering::SeqCst) != token {
+            return;
+        }
+        let mut s = shared.lock().unwrap();
+        s.is_running = false;
+        s.last_matched_file.clear();
+        if is_perm {
+            s.permission_needed = true;
+        }
+        s.status_text = msg;
+        s.status_kind = StatusKind::Error;
+        ctx.request_repaint();
+    };
+
+    while is_active() {
+        let tick_start = Instant::now();
+
+        let frame = match platform::capture_window(window_id) {
+            Ok(f) => f,
+            Err(err) => {
+                if is_active() {
+                    stop_with_error(
+                        format!("截取已停止：{err}"),
+                        err.is_permission_denied(),
+                        &mut audio,
+                    );
+                }
+                return;
+            }
+        };
+        if !is_active() {
+            break;
+        }
+
+        // Keep window title/size up to date in UI.
+        {
+            let mut s = shared.lock().unwrap();
+            if s.selected_window.as_ref().map(|w| w.id) == Some(frame.window.id) {
+                s.selected_window = Some(frame.window);
+            }
+        }
+
+        let Some(crop_rect) =
+            crop_geometry::pixel_crop_rect(selection, frame.image.width, frame.image.height)
+        else {
+            stop_with_error(
+                "字幕框选区域无效，已停止。请重新框选。".to_string(),
+                false,
+                &mut audio,
+            );
+            return;
+        };
+        let Some(cropped) = frame.image.crop(crop_rect) else {
+            stop_with_error(
+                "字幕框选区域越界，已停止。请重新框选。".to_string(),
+                false,
+                &mut audio,
+            );
+            return;
+        };
+
+        let ocr_lines = match platform::recognize_rgba(
+            &cropped.rgba,
+            cropped.width,
+            cropped.height,
+            1,
+        ) {
+            Ok(lines) => lines,
+            Err(err) => {
+                if !is_active() {
+                    break;
+                }
+                let action = gate.consume(None);
+                let mut s = shared.lock().unwrap();
+                if action == VoiceGateAction::StoppedAfterMisses {
+                    audio.stop();
+                    s.last_matched_file.clear();
+                    s.status_text =
+                        "字幕连续 3 帧缺失，已停止并重置；同一句再次稳定出现时会重新播放。"
+                            .to_string();
+                    s.status_kind = StatusKind::Working;
+                } else {
+                    s.status_text = format!("文字识别失败，正在重试：{err}");
+                    s.status_kind = StatusKind::Warning;
+                }
+                ctx.request_repaint();
+                sleep_remainder(tick_start, &is_active);
+                continue;
+            }
+        };
+
+        if !is_active() {
+            break;
+        }
+
+        let texts: Vec<String> = ocr_lines
+            .into_iter()
+            .map(|l| l.text)
+            .filter(|t| !t.is_empty())
+            .collect();
+        let ocr_preview = if texts.is_empty() {
+            "（未识别到文字）".to_string()
+        } else {
+            texts.join(" / ")
+        };
+
+        let resolution = subtitle_extractor::resolve_subtitle(&texts, &pack);
+        match resolution {
+            SubtitleResolution::Ambiguous(_) => {
+                let action = gate.consume(None);
+                let mut s = shared.lock().unwrap();
+                s.last_ocr_text = ocr_preview;
+                if action == VoiceGateAction::StoppedAfterMisses {
+                    audio.stop();
+                    s.last_matched_file.clear();
+                    s.status_text =
+                        "字幕连续 3 帧缺失，已停止并重置；同一句再次稳定出现时会重新播放。"
+                            .to_string();
+                    s.status_kind = StatusKind::Working;
+                } else {
+                    s.status_text = "识别到多个冲突候选，不猜测、不切换。".to_string();
+                    s.status_kind = StatusKind::Warning;
+                }
+            }
+            SubtitleResolution::NoMatch => {
+                let action = gate.consume(None);
+                let mut s = shared.lock().unwrap();
+                s.last_ocr_text = ocr_preview;
+                if action == VoiceGateAction::StoppedAfterMisses {
+                    audio.stop();
+                    s.last_matched_file.clear();
+                    s.status_text =
+                        "字幕连续 3 帧缺失，已停止并重置；同一句再次稳定出现时会重新播放。"
+                            .to_string();
+                    s.status_kind = StatusKind::Working;
+                } else {
+                    s.status_text = if texts.is_empty() {
+                        "字幕框选内暂无文字。".to_string()
+                    } else {
+                        "未匹配到本地语音。".to_string()
+                    };
+                    s.status_kind = StatusKind::Working;
+                }
+            }
+            SubtitleResolution::Matched(matched) => {
+                let Some(entry) = pack.entry(&matched.entry_id) else {
+                    let action = gate.consume(None);
+                    if action == VoiceGateAction::StoppedAfterMisses {
+                        audio.stop();
+                        let mut s = shared.lock().unwrap();
+                        s.last_ocr_text = ocr_preview;
+                        s.last_matched_file.clear();
+                    }
+                    ctx.request_repaint();
+                    sleep_remainder(tick_start, &is_active);
+                    continue;
+                };
+
+                let action = gate.consume(Some(&matched.entry_id));
+                match action {
+                    VoiceGateAction::Started(_) | VoiceGateAction::Interrupted(_) => {
+                        if let Err(err) = audio.play(&entry.path, &entry.file) {
+                            stop_with_error(format!("本地音频播放失败：{err}"), false, &mut audio);
+                            return;
+                        }
+                        let kind = match matched.kind {
+                            SubtitleMatchKind::Exact => "精确匹配",
+                            SubtitleMatchKind::Fuzzy => "容错匹配（1 处差异）",
+                        };
+                        let mut s = shared.lock().unwrap();
+                        s.last_ocr_text = ocr_preview;
+                        s.last_matched_file = entry.file.clone();
+                        s.status_text = format!("{kind}，正在播放：{}", entry.file);
+                        s.status_kind = StatusKind::Playing;
+                    }
+                    VoiceGateAction::None => {
+                        let mut s = shared.lock().unwrap();
+                        s.last_ocr_text = ocr_preview;
+                        if gate.held_entry_id() == Some(matched.entry_id.as_str()) {
+                            s.status_text =
+                                format!("同一字幕保持中，不重复播放：{}", entry.file);
+                            s.status_kind = StatusKind::Playing;
+                        } else {
+                            s.status_text = "已识别，等待连续 2 帧确认…".to_string();
+                            s.status_kind = StatusKind::Working;
+                        }
+                    }
+                    VoiceGateAction::StoppedAfterMisses => {
+                        audio.stop();
+                        let mut s = shared.lock().unwrap();
+                        s.last_ocr_text = ocr_preview;
+                        s.last_matched_file.clear();
+                        s.status_text =
+                            "字幕连续 3 帧缺失，已停止并重置；同一句再次稳定出现时会重新播放。"
+                                .to_string();
+                        s.status_kind = StatusKind::Working;
+                    }
+                }
+            }
+        }
+
+        ctx.request_repaint();
+        sleep_remainder(tick_start, &is_active);
+    }
+
+    audio.stop();
+}
+
+fn sleep_remainder(tick_start: Instant, is_active: &impl Fn() -> bool) {
+    let step = Duration::from_millis(35);
+    while is_active() {
+        let elapsed = tick_start.elapsed();
+        if elapsed >= CAPTURE_INTERVAL {
+            break;
+        }
+        let remain = CAPTURE_INTERVAL - elapsed;
+        thread::sleep(remain.min(step));
+    }
+}
+
+impl eframe::App for WorkshopApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.sync_pending_texture(ctx);
+
+        // Snapshot UI state so we never hold the mutex during button callbacks.
+        let snapshot = {
+            let s = self.shared.lock().unwrap();
+            UiSnapshot {
+                has_pack: s.pack.is_some(),
+                pack_path: s.pack_path.clone(),
+                package_status: s.package_status.clone(),
+                is_loading_pack: s.is_loading_pack,
+                windows: s.windows.clone(),
+                show_window_picker: s.show_window_picker,
+                is_fetching_windows: s.is_fetching_windows,
+                selected_window: s.selected_window.clone(),
+                preview_size: s.preview_size,
+                has_preview: s.has_preview,
+                is_preview_loading: s.is_preview_loading,
+                selection: s.selection,
+                is_running: s.is_running,
+                status_text: s.status_text.clone(),
+                status_kind: s.status_kind,
+                last_ocr_text: s.last_ocr_text.clone(),
+                last_matched_file: s.last_matched_file.clone(),
+                permission_needed: s.permission_needed,
+            }
+        };
+
+        let mut want_choose_pack = false;
+        let mut want_refresh_windows = false;
+        let mut want_request_perm = false;
+        let mut want_open_settings = false;
+        let mut want_refresh_preview = false;
+        let mut want_clear_selection = false;
+        let mut want_start = false;
+        let mut want_stop = false;
+        let mut picked_window: Option<ShareableWindow> = None;
+        let mut close_picker = false;
+        let mut new_selection: Option<NormalizedRect> = None;
+
+        // Bottom bar
+        egui::TopBottomPanel::bottom("bottom_bar")
+            .exact_height(52.0)
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        5.0,
+                        snapshot.status_kind.color(),
+                    );
+                    ui.label(snapshot.readiness_text());
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let start_btn = egui::Button::new("开始播放")
+                            .min_size(Vec2::new(92.0, 30.0));
+                        if ui.add_enabled(snapshot.can_start(), start_btn).clicked() {
+                            want_start = true;
+                        }
+                        let stop_btn = egui::Button::new("停止")
+                            .min_size(Vec2::new(72.0, 30.0));
+                        if ui.add_enabled(snapshot.is_running, stop_btn).clicked() {
+                            want_stop = true;
+                        }
+                    });
+                });
+            });
+
+        // Main content
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(10.0, 12.0);
+
+                // Header
+                ui.horizontal(|ui| {
+                    ui.heading("提瓦特伴音 (teyvat-dub)");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.weak(platform::platform_label());
+                    });
+                });
+                ui.weak("原神支线/世界任务本地配音播放器 · 纯原生跨平台（零 WebView）");
+
+                // 1. Package card
+                section_card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("1. 提取包");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !snapshot.is_loading_pack,
+                                    egui::Button::new("选择提取包…"),
+                                )
+                                .clicked()
+                            {
+                                want_choose_pack = true;
+                            }
+                            if snapshot.is_loading_pack {
+                                ui.spinner();
+                            }
+                        });
+                    });
+                    ui.label(&snapshot.package_status);
+                    if !snapshot.pack_path.is_empty() {
+                        ui.small(
+                            egui::RichText::new(&snapshot.pack_path)
+                                .monospace()
+                                .weak(),
+                        );
+                    }
+                });
+
+                // 2. Window card
+                section_card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("2. 游戏 / 浏览器窗口");
+                        if snapshot.is_fetching_windows {
+                            ui.spinner();
+                        }
+                    });
+                    ui.label(snapshot.window_status());
+
+                    if snapshot.permission_needed && platform::needs_screen_permission_flow() {
+                        egui::Frame::group(ui.style())
+                            .fill(Color32::from_rgba_unmultiplied(230, 148, 36, 30))
+                            .rounding(Rounding::same(6.0))
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(
+                                        Color32::from_rgb(230, 148, 36),
+                                        "屏幕录制权限未开启，授权后通常需要重新启动应用。",
+                                    );
+                                    if ui.button("请求权限").clicked() {
+                                        want_request_perm = true;
+                                    }
+                                    if ui.button("打开系统设置").clicked() {
+                                        want_open_settings = true;
+                                    }
+                                });
+                            });
+                    }
+
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                !snapshot.is_fetching_windows,
+                                egui::Button::new("选择游戏窗口…"),
+                            )
+                            .clicked()
+                        {
+                            want_refresh_windows = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                !snapshot.is_running
+                                    && snapshot.selected_window.is_some()
+                                    && !snapshot.is_preview_loading,
+                                egui::Button::new("刷新预览"),
+                            )
+                            .clicked()
+                        {
+                            want_refresh_preview = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                snapshot.selection.is_some() && !snapshot.is_running,
+                                egui::Button::new("清除框选"),
+                            )
+                            .clicked()
+                        {
+                            want_clear_selection = true;
+                        }
+                    });
+                });
+
+                // 3. Preview & selection card
+                section_card(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.strong("3. 字幕框选");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.small(
+                                egui::RichText::new(snapshot.selection_summary())
+                                    .monospace()
+                                    .weak(),
+                            );
+                        });
+                    });
+
+                    let preview_height = if self.preview_texture.is_some() {
+                        300.0
+                    } else {
+                        190.0
+                    };
+                    let desired = Vec2::new(ui.available_width(), preview_height);
+                    let (canvas_rect, response) =
+                        ui.allocate_exact_size(desired, egui::Sense::drag());
+
+                    let painter = ui.painter_at(canvas_rect);
+                    painter.rect_filled(
+                        canvas_rect,
+                        Rounding::same(8.0),
+                        Color32::from_rgb(20, 22, 26),
+                    );
+
+                    if let (Some(tex), Some((img_w, img_h))) =
+                        (&self.preview_texture, snapshot.preview_size)
+                    {
+                        let fit_rel = crop_geometry::aspect_fit_rect(
+                            img_w as f64,
+                            img_h as f64,
+                            canvas_rect.width() as f64,
+                            canvas_rect.height() as f64,
+                        );
+                        let fit_rect = Rect::from_min_size(
+                            Pos2::new(
+                                canvas_rect.min.x + fit_rel.x as f32,
+                                canvas_rect.min.y + fit_rel.y as f32,
+                            ),
+                            Vec2::new(fit_rel.width as f32, fit_rel.height as f32),
+                        );
+
+                        painter.image(
+                            tex.id(),
+                            fit_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+
+                        // Handle drag selection when not running.
+                        if !snapshot.is_running {
+                            if response.drag_started() {
+                                if let Some(pos) = response.interact_pointer_pos() {
+                                    if fit_rect.contains(pos) {
+                                        self.drag_start = Some(pos);
+                                        self.drag_current = Some(pos);
+                                    }
+                                }
+                            } else if response.dragged() {
+                                if self.drag_start.is_some() {
+                                    if let Some(pos) = response.interact_pointer_pos() {
+                                        self.drag_current = Some(clamp_pos(pos, fit_rect));
+                                    }
+                                }
+                            } else if response.drag_stopped() {
+                                if let (Some(start), Some(end)) =
+                                    (self.drag_start.take(), self.drag_current.take())
+                                {
+                                    let sel_rect = Rect::from_two_pos(start, end);
+                                    if sel_rect.width() >= 8.0 && sel_rect.height() >= 8.0 {
+                                        let rel_view = RectF {
+                                            x: (sel_rect.min.x - canvas_rect.min.x) as f64,
+                                            y: (sel_rect.min.y - canvas_rect.min.y) as f64,
+                                            width: sel_rect.width() as f64,
+                                            height: sel_rect.height() as f64,
+                                        };
+                                        if let Some(norm) = crop_geometry::normalized_selection(
+                                            rel_view,
+                                            img_w as f64,
+                                            img_h as f64,
+                                            canvas_rect.width() as f64,
+                                            canvas_rect.height() as f64,
+                                        ) {
+                                            if norm.is_usable(0.01) {
+                                                new_selection = Some(norm);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            self.drag_start = None;
+                            self.drag_current = None;
+                        }
+
+                        // Draw active drag rect or saved selection rect.
+                        let visible_sel = if let (Some(a), Some(b)) =
+                            (self.drag_start, self.drag_current)
+                        {
+                            Some(Rect::from_two_pos(a, b).intersect(fit_rect))
+                        } else {
+                            snapshot.selection.map(|sel| {
+                                Rect::from_min_size(
+                                    Pos2::new(
+                                        fit_rect.min.x + (sel.x as f32) * fit_rect.width(),
+                                        fit_rect.min.y + (sel.y as f32) * fit_rect.height(),
+                                    ),
+                                    Vec2::new(
+                                        (sel.width as f32) * fit_rect.width(),
+                                        (sel.height as f32) * fit_rect.height(),
+                                    ),
+                                )
+                            })
+                        };
+
+                        if let Some(r) = visible_sel {
+                            if r.width() > 0.0 && r.height() > 0.0 {
+                                painter.rect_filled(
+                                    r,
+                                    Rounding::ZERO,
+                                    Color32::from_rgba_unmultiplied(64, 156, 255, 45),
+                                );
+                                painter.rect_stroke(
+                                    r,
+                                    Rounding::ZERO,
+                                    Stroke::new(2.0_f32, Color32::from_rgb(64, 156, 255)),
+                                );
+                            }
+                        } else if snapshot.selection.is_none() && self.drag_start.is_none() {
+                            painter.text(
+                                fit_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "在截图上按住鼠标拖动，框选字幕区域",
+                                egui::FontId::proportional(14.0),
+                                Color32::WHITE,
+                            );
+                        }
+
+                        if snapshot.is_running {
+                            painter.rect_filled(
+                                canvas_rect,
+                                Rounding::same(8.0),
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 60),
+                            );
+                            painter.text(
+                                canvas_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "运行中，停止后可重新框选",
+                                egui::FontId::proportional(14.0),
+                                Color32::WHITE,
+                            );
+                        } else if snapshot.is_preview_loading {
+                            painter.rect_filled(
+                                canvas_rect,
+                                Rounding::same(8.0),
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 100),
+                            );
+                            painter.text(
+                                canvas_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "正在截取窗口静态预览…",
+                                egui::FontId::proportional(14.0),
+                                Color32::WHITE,
+                            );
+                        }
+                    } else {
+                        let msg = if snapshot.is_preview_loading {
+                            "正在截取窗口静态预览…"
+                        } else {
+                            "选择游戏窗口后会自动截取静态预览"
+                        };
+                        painter.text(
+                            canvas_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            msg,
+                            egui::FontId::proportional(14.0),
+                            Color32::from_gray(190),
+                        );
+                    }
+
+                    ui.small(
+                        egui::RichText::new(
+                            "在截图上拖动框选字幕区域。坐标按原始图像归一化保存，预览黑边不计入选区。",
+                        )
+                        .weak(),
+                    );
+                });
+
+                // 4. Live status card
+                section_card(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                        ui.painter().circle_filled(
+                            dot_rect.center(),
+                            5.0,
+                            snapshot.status_kind.color(),
+                        );
+                        ui.label(&snapshot.status_text);
+                    });
+                    if !snapshot.last_ocr_text.is_empty() {
+                        ui.small(format!("最近 OCR：{}", snapshot.last_ocr_text));
+                    }
+                    if !snapshot.last_matched_file.is_empty() {
+                        ui.small(
+                            egui::RichText::new(format!(
+                                "当前语音：{}",
+                                snapshot.last_matched_file
+                            ))
+                            .monospace(),
+                        );
+                    }
+                });
+            });
+        });
+
+        // Window picker modal
+        if snapshot.show_window_picker {
+            let mut open = true;
+            egui::Window::new("选择游戏 / 浏览器窗口")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([580.0, 420.0])
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.weak("仅列出当前可见窗口（已忽略本应用）。请选择游戏或云游戏浏览器窗口。");
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !snapshot.is_fetching_windows,
+                                    egui::Button::new("重新扫描"),
+                                )
+                                .clicked()
+                            {
+                                want_refresh_windows = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    if snapshot.is_fetching_windows {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(40.0);
+                            ui.spinner();
+                            ui.label("正在扫描可见窗口…");
+                        });
+                    } else if snapshot.windows.is_empty() {
+                        ui.vertical_centered(|ui| {
+                            ui.add_space(32.0);
+                            ui.label(&snapshot.status_text);
+                            if snapshot.permission_needed && platform::needs_screen_permission_flow()
+                            {
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    if ui.button("请求屏幕录制权限").clicked() {
+                                        want_request_perm = true;
+                                    }
+                                    if ui.button("打开系统设置").clicked() {
+                                        want_open_settings = true;
+                                    }
+                                });
+                            }
+                        });
+                    } else {
+                        egui::ScrollArea::vertical()
+                            .max_height(310.0)
+                            .show(ui, |ui| {
+                                for item in &snapshot.windows {
+                                    ui.group(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.strong(&item.app_name);
+                                                ui.small(item.display_title());
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.button("选择").clicked() {
+                                                        picked_window = Some(item.clone());
+                                                    }
+                                                    ui.small(
+                                                        egui::RichText::new(format!(
+                                                            "{}×{}",
+                                                            item.width, item.height
+                                                        ))
+                                                        .monospace()
+                                                        .weak(),
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    });
+                                }
+                            });
+                    }
+
+                    ui.separator();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("取消").clicked() {
+                            close_picker = true;
+                        }
+                    });
+                });
+            if !open {
+                close_picker = true;
+            }
+        }
+
+        // Dispatch UI actions
+        if close_picker {
+            self.shared.lock().unwrap().show_window_picker = false;
+        }
+        if want_choose_pack {
+            self.choose_package();
+        }
+        if want_refresh_windows {
+            self.refresh_windows();
+        }
+        if want_request_perm {
+            self.request_permission();
+        }
+        if want_open_settings {
+            platform::open_screen_settings();
+        }
+        if let Some(win) = picked_window {
+            self.select_window(win);
+        }
+        if want_refresh_preview {
+            self.refresh_preview();
+        }
+        if want_clear_selection {
+            self.update_selection(None);
+        }
+        if let Some(norm) = new_selection {
+            self.update_selection(Some(norm));
+        }
+        if want_start {
+            self.start();
+        }
+        if want_stop {
+            self.stop_with_reason(Some("已停止。"), StatusKind::Idle);
+        }
+    }
+}
+
+fn section_card(ui: &mut egui::Ui, add_contents: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style())
+        .rounding(Rounding::same(10.0))
+        .inner_margin(egui::Margin::same(12.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            add_contents(ui);
+        });
+}
+
+fn clamp_pos(pos: Pos2, rect: Rect) -> Pos2 {
+    Pos2::new(
+        pos.x.clamp(rect.min.x, rect.max.x),
+        pos.y.clamp(rect.min.y, rect.max.y),
+    )
+}
+
+struct UiSnapshot {
+    has_pack: bool,
+    pack_path: String,
+    package_status: String,
+    is_loading_pack: bool,
+    windows: Vec<ShareableWindow>,
+    show_window_picker: bool,
+    is_fetching_windows: bool,
+    selected_window: Option<ShareableWindow>,
+    preview_size: Option<(u32, u32)>,
+    has_preview: bool,
+    is_preview_loading: bool,
+    selection: Option<NormalizedRect>,
+    is_running: bool,
+    status_text: String,
+    status_kind: StatusKind,
+    last_ocr_text: String,
+    last_matched_file: String,
+    permission_needed: bool,
+}
+
+impl UiSnapshot {
+    fn can_start(&self) -> bool {
+        !self.is_running
+            && !self.is_loading_pack
+            && self.has_pack
+            && self.selected_window.is_some()
+            && self.has_preview
+            && self.selection.map(|r| r.is_usable(0.01)).unwrap_or(false)
+    }
+
+    fn window_status(&self) -> String {
+        match &self.selected_window {
+            Some(w) => format!("{} · {}", w.app_name, w.display_title()),
+            None => "尚未选择窗口".to_string(),
+        }
+    }
+
+    fn readiness_text(&self) -> &'static str {
+        if self.is_running {
+            "运行中"
+        } else if self.is_loading_pack {
+            "读取提取包中"
+        } else if !self.has_pack {
+            "先选择提取包"
+        } else if self.selected_window.is_none() {
+            "再选择游戏窗口"
+        } else if !self.has_preview {
+            "等待窗口预览"
+        } else if !self.selection.map(|r| r.is_usable(0.01)).unwrap_or(false) {
+            "请框选字幕区域"
+        } else {
+            "可以开始"
+        }
+    }
+
+    fn selection_summary(&self) -> String {
+        match self.selection {
+            Some(sel) => format!(
+                "x {:.1}% · y {:.1}% · 宽 {:.1}% · 高 {:.1}%",
+                sel.x * 100.0,
+                sel.y * 100.0,
+                sel.width * 100.0,
+                sel.height * 100.0
+            ),
+            None => "尚未框选字幕区域".to_string(),
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn _keep_pathbuf_used(_: PathBuf) {}

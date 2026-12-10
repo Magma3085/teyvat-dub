@@ -1,0 +1,207 @@
+use std::fmt;
+
+use crate::core::crop_geometry::PixelRect;
+use crate::core::ocr_grouping::OcrLine;
+
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "windows")]
+mod windows;
+
+#[derive(Debug, Clone)]
+pub struct ShareableWindow {
+    pub id: u64,
+    pub app_name: String,
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl ShareableWindow {
+    pub fn display_title(&self) -> &str {
+        if self.title.is_empty() {
+            "（无标题窗口）"
+        } else {
+            &self.title
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CapturedImage {
+    pub rgba: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CapturedImage {
+    pub fn crop(&self, rect: PixelRect) -> Option<CapturedImage> {
+        if rect.width == 0
+            || rect.height == 0
+            || rect.x.checked_add(rect.width)? > self.width
+            || rect.y.checked_add(rect.height)? > self.height
+        {
+            return None;
+        }
+        let src_stride = self.width as usize * 4;
+        let dst_stride = rect.width as usize * 4;
+        let mut out = vec![0u8; dst_stride * rect.height as usize];
+        for row in 0..rect.height as usize {
+            let src_start = (rect.y as usize + row) * src_stride + rect.x as usize * 4;
+            let dst_start = row * dst_stride;
+            out[dst_start..dst_start + dst_stride]
+                .copy_from_slice(&self.rgba[src_start..src_start + dst_stride]);
+        }
+        Some(CapturedImage {
+            rgba: out,
+            width: rect.width,
+            height: rect.height,
+        })
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum CaptureError {
+    PermissionDenied,
+    NoWindows,
+    WindowUnavailable,
+    EmptyImage,
+    Failed(String),
+}
+
+impl CaptureError {
+    pub fn is_permission_denied(&self) -> bool {
+        matches!(self, Self::PermissionDenied)
+    }
+}
+
+impl fmt::Display for CaptureError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PermissionDenied => write!(
+                f,
+                "未获得屏幕录制权限。请到“系统设置 > 隐私与安全性 > 屏幕与系统音频录制”中允许“提瓦特伴音”，授权后重新启动应用。"
+            ),
+            Self::NoWindows => write!(
+                f,
+                "未找到可共享的可见窗口。请确认游戏或浏览器窗口已打开且未最小化。"
+            ),
+            Self::WindowUnavailable => write!(
+                f,
+                "所选窗口已关闭、最小化或不在当前桌面。请确认窗口可见后刷新预览或重新选择窗口。"
+            ),
+            Self::EmptyImage => write!(f, "窗口截取没有返回图像，窗口可能已最小化或关闭。"),
+            Self::Failed(detail) => {
+                write!(f, "窗口截取失败：{detail}。请确认窗口仍然打开，然后刷新预览。")
+            }
+        }
+    }
+}
+
+impl std::error::Error for CaptureError {}
+
+#[derive(Debug, Clone)]
+pub struct CaptureFrame {
+    pub window: ShareableWindow,
+    pub image: CapturedImage,
+}
+
+pub fn platform_label() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        "macOS 原生 · ScreenCaptureKit + Vision"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "Windows 原生 · WGC + Windows.Media.Ocr"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        "跨平台核心"
+    }
+}
+
+pub fn needs_screen_permission_flow() -> bool {
+    cfg!(target_os = "macos")
+}
+
+pub fn preflight_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::preflight_permission()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn request_permission() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        macos::request_permission()
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        true
+    }
+}
+
+pub fn open_screen_settings() {
+    #[cfg(target_os = "macos")]
+    {
+        macos::open_screen_settings();
+    }
+}
+
+pub fn list_windows() -> Result<Vec<ShareableWindow>, CaptureError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::list_windows()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::list_windows()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Err(CaptureError::Failed("当前操作系统不支持窗口捕获".to_string()))
+    }
+}
+
+pub fn capture_window(window_id: u64) -> Result<CaptureFrame, CaptureError> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::capture_window(window_id)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::capture_window(window_id)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = window_id;
+        Err(CaptureError::Failed("当前操作系统不支持窗口捕获".to_string()))
+    }
+}
+
+pub fn recognize_rgba(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    orientation: u32,
+) -> Result<Vec<OcrLine>, String> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::recognize_rgba(rgba, width, height, orientation)
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::recognize_rgba(rgba, width, height, orientation)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = (rgba, width, height, orientation);
+        Err("当前操作系统不支持离线 OCR".to_string())
+    }
+}

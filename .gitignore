@@ -1,0 +1,17 @@
+# macOS & Windows OS metadata
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Rust build artifacts & packaged binaries
+/app/target/
+/app/dist/
+
+# Local media assets & voice packs (do not commit copyrighted/personal audio)
+/materials/
+/voice-packs/
+*.mp3
+*.m4a
+*.wav
+*.mp4
+*.zip
