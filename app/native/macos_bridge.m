@@ -3,9 +3,12 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <Vision/Vision.h>
+#include <fcntl.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
+#include <unistd.h>
 
 enum {
     GVW_OK = 0,
@@ -554,5 +557,54 @@ int32_t gvw_macos_send_space_if_foreground(uint32_t window_id, char **out_err) {
         CFRelease(down);
         CFRelease(up);
         return GVW_OK;
+    }
+}
+
+/// Acquires an exclusive non-blocking file lock for single-instance enforcement.
+/// Returns a valid file descriptor (>= 0) on success, or -1 when another
+/// instance already holds the lock.
+int32_t gvw_macos_acquire_single_instance_lock(void) {
+    @autoreleasepool {
+        NSString *lockPath = [NSTemporaryDirectory()
+            stringByAppendingPathComponent:@"teyvat-dub-single-instance.lock"];
+        const char *cpath = [lockPath fileSystemRepresentation];
+        if (!cpath) return -1;
+
+        int fd = open(cpath, O_CREAT | O_RDWR, 0600);
+        if (fd < 0) return -1;
+
+        if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+            close(fd);
+            return -1;
+        }
+        fcntl(fd, F_SETFD, FD_CLOEXEC);
+        return (int32_t)fd;
+    }
+}
+
+void gvw_macos_release_single_instance_lock(int32_t fd) {
+    if (fd >= 0) {
+        flock(fd, LOCK_UN);
+        close(fd);
+    }
+}
+
+void gvw_macos_activate_existing_instance(void) {
+    @autoreleasepool {
+        NSRunningApplication *current = [NSRunningApplication currentApplication];
+        pid_t myPid = current.processIdentifier;
+        NSString *bundleId = current.bundleIdentifier;
+        NSURL *execUrl = current.executableURL;
+
+        for (NSRunningApplication *app in [[NSWorkspace sharedWorkspace] runningApplications]) {
+            if (app.processIdentifier == myPid) continue;
+            BOOL sameBundle = bundleId.length > 0 && [app.bundleIdentifier isEqualToString:bundleId];
+            BOOL sameExec = execUrl != nil && app.executableURL != nil
+                && [app.executableURL.path isEqualToString:execUrl.path];
+            if (sameBundle || sameExec) {
+                [app activateWithOptions:NSApplicationActivateAllWindows];
+                break;
+            }
+        }
     }
 }

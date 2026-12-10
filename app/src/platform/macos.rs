@@ -76,6 +76,9 @@ extern "C" {
         out_err: *mut *mut c_char,
     ) -> i32;
     fn gvw_macos_send_space_if_foreground(window_id: u32, out_err: *mut *mut c_char) -> i32;
+    fn gvw_macos_acquire_single_instance_lock() -> i32;
+    fn gvw_macos_release_single_instance_lock(fd: i32);
+    fn gvw_macos_activate_existing_instance();
 }
 
 unsafe fn take_c_string(ptr: *mut c_char) -> String {
@@ -287,5 +290,27 @@ pub fn send_space_if_foreground(window_id: u64) -> Result<AutoAdvanceOutcome, St
                 err_msg
             }),
         }
+    }
+}
+
+pub struct SingleInstanceLock {
+    fd: i32,
+}
+
+impl SingleInstanceLock {
+    pub fn acquire() -> Option<Self> {
+        let fd = unsafe { gvw_macos_acquire_single_instance_lock() };
+        if fd >= 0 {
+            Some(Self { fd })
+        } else {
+            unsafe { gvw_macos_activate_existing_instance() };
+            None
+        }
+    }
+}
+
+impl Drop for SingleInstanceLock {
+    fn drop(&mut self) {
+        unsafe { gvw_macos_release_single_instance_lock(self.fd) };
     }
 }

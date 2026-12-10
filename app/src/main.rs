@@ -25,6 +25,10 @@ fn main() {
         std::process::exit(code);
     }
 
+    let Some(_instance_guard) = platform::acquire_single_instance() else {
+        return;
+    };
+
     if let Err(err) = app::run_gui() {
         eprintln!("启动图形界面失败：{err}");
         std::process::exit(1);

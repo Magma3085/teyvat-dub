@@ -281,6 +281,31 @@ pub fn recognize_image(
     }
 }
 
+pub struct SingleInstanceGuard {
+    #[cfg(target_os = "macos")]
+    _inner: macos::SingleInstanceLock,
+    #[cfg(target_os = "windows")]
+    _inner: windows::SingleInstanceLock,
+}
+
+/// Acquires a per-user single-instance lock for the GUI process.
+/// Returns `None` when another instance is already running (after attempting
+/// to focus the existing window or notify the user).
+pub fn acquire_single_instance() -> Option<SingleInstanceGuard> {
+    #[cfg(target_os = "macos")]
+    {
+        macos::SingleInstanceLock::acquire().map(|_inner| SingleInstanceGuard { _inner })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::SingleInstanceLock::acquire().map(|_inner| SingleInstanceGuard { _inner })
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        Some(SingleInstanceGuard {})
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AutoAdvanceOutcome {
     Sent,

@@ -17,7 +17,10 @@ use windows::Graphics::Imaging::{BitmapAlphaMode, BitmapPixelFormat, SoftwareBit
 use windows::Graphics::SizeInt32;
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::Streams::DataWriter;
-use windows::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{
+    BOOL, CloseHandle, GetLastError, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, HANDLE, HWND,
+    LPARAM, RECT,
+};
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D11::{
     D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BOX,
@@ -33,7 +36,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Storage::Xps::PrintWindow;
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    CreateMutexW, GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::System::WinRT::Direct3D11::{
@@ -46,9 +49,10 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetForegroundWindow, GetWindowLongW, GetWindowRect,
+    EnumWindows, FindWindowW, GetAncestor, GetForegroundWindow, GetWindowLongW, GetWindowRect,
     GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-    IsWindowVisible, GA_ROOT, GWL_EXSTYLE, WS_EX_TOOLWINDOW,
+    IsWindowVisible, MessageBoxW, SetForegroundWindow, ShowWindow, GA_ROOT, GWL_EXSTYLE,
+    MB_ICONINFORMATION, MB_OK, SW_RESTORE, WS_EX_TOOLWINDOW,
 };
 
 use crate::core::crop_geometry::{self, NormalizedRect, PixelRect};
@@ -951,4 +955,74 @@ pub fn send_space_if_foreground(window_id: u64) -> Result<AutoAdvanceOutcome, St
         return Err("释放空格键被系统拦截".to_string());
     }
     Ok(AutoAdvanceOutcome::Sent)
+}
+
+pub struct SingleInstanceLock {
+    handle: HANDLE,
+}
+
+impl SingleInstanceLock {
+    pub fn acquire() -> Option<Self> {
+        let mutex_name = HSTRING::from(r"Local\TeyvatDubSingleInstanceMutex_v1");
+        match unsafe { CreateMutexW(None, false, &mutex_name) } {
+            Ok(handle) => {
+                if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                    unsafe {
+                        let _ = CloseHandle(handle);
+                    }
+                    focus_existing_window_or_notify();
+                    None
+                } else {
+                    Some(Self { handle })
+                }
+            }
+            Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                // Another instance (likely running as Administrator) already owns the mutex.
+                focus_existing_window_or_notify();
+                None
+            }
+            Err(_) => {
+                // Unexpected OS error creating mutex; do not block launching.
+                Some(Self {
+                    handle: HANDLE(std::ptr::null_mut()),
+                })
+            }
+        }
+    }
+}
+
+impl Drop for SingleInstanceLock {
+    fn drop(&mut self) {
+        if !self.handle.0.is_null() {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+fn focus_existing_window_or_notify() {
+    let title = HSTRING::from("提瓦特伴音 · teyvat-dub");
+    let focused = if let Ok(hwnd) = unsafe { FindWindowW(None, &title) } {
+        if !hwnd.0.is_null() {
+            unsafe {
+                if IsIconic(hwnd).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_RESTORE);
+                }
+                SetForegroundWindow(hwnd).as_bool()
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
+    if !focused {
+        let msg = HSTRING::from("「提瓦特伴音」已经在运行中，同一时间仅允许打开一个窗口。");
+        let caption = HSTRING::from("提瓦特伴音");
+        unsafe {
+            let _ = MessageBoxW(None, &msg, &caption, MB_OK | MB_ICONINFORMATION);
+        }
+    }
 }
