@@ -142,12 +142,13 @@ pub fn view_rect_from_normalized(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubtitlePreset {
     /// Unified automatic preset covering both PC keyboard/mouse (y=0.845..0.935)
-    /// and Gamepad (y=0.819..0.910) dialogue areas in one box (x=0.13..0.85,
-    /// y=0.810..0.935), while physically excluding:
-    /// - speaker + NPC title above (y <= 0.806)
-    /// - bottom-right gamepad prompts `X 自动 / A 确认` (x >= 0.86)
-    /// - bottom-right `UID: xxxxx` watermark (x >= 0.88, y >= 0.97)
-    /// - bottom continue diamond (y >= 0.94..0.97)
+    /// and Gamepad (without title y=0.805..0.895, with title y=0.819..0.910)
+    /// dialogue areas in one box (x=0.12..0.86, y=0.792..0.937), while
+    /// physically excluding:
+    /// - gamepad speaker line above (y <= 0.782)
+    /// - bottom-right gamepad prompts `X 自动 / A 确认` (x >= 0.862)
+    /// - bottom-right `UID: xxxxx` watermark (x >= 0.885, y >= 0.975)
+    /// - PC bottom continue diamond (y >= 0.970)
     GenshinAuto,
     /// User dragged a custom rectangle on the preview.
     Manual,
@@ -159,7 +160,7 @@ impl SubtitlePreset {
     /// capture is slightly taller than 16:9.
     pub fn normalized_rect(self, image_width: u32, image_height: u32) -> Option<NormalizedRect> {
         let (rel_x, rel_y, rel_w, rel_h) = match self {
-            Self::GenshinAuto => (0.13, 0.810, 0.72, 0.125),
+            Self::GenshinAuto => (0.12, 0.792, 0.74, 0.145),
             Self::Manual => return None,
         };
 

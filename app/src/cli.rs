@@ -798,9 +798,14 @@ fn test_geometry(ctx: &mut TestContext) {
     let auto_box = SubtitlePreset::GenshinAuto.normalized_rect(1920, 1080);
     ctx.expect(
         auto_box
-            .map(|r| r.is_usable(0.01) && r.x + r.width <= 0.86 && r.y >= 0.805 && r.y + r.height <= 0.94)
+            .map(|r| {
+                r.is_usable(0.01)
+                    && r.x + r.width <= 0.865
+                    && r.y <= 0.795
+                    && r.y + r.height <= 0.945
+            })
             .unwrap_or(false),
-        "统一自动字幕预设同时覆盖 PC 键鼠与手柄正文并避开 UID/按钮/说话人",
+        "统一自动字幕预设同时覆盖 PC 键鼠与无称号手柄正文并避开 UID/按钮",
     );
 }
 
