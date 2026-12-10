@@ -189,12 +189,14 @@ pub fn capture_window(window_id: u64) -> Result<CaptureFrame, CaptureError> {
 
 #[derive(Debug, Clone)]
 pub enum CaptureTick {
-    /// A new cropped subtitle frame ready for OCR.
+    /// A new cropped subtitle frame ready for OCR, optionally bundled with a
+    /// full-window RGBA preview snapshot requested by the user while running.
     Frame {
         window: ShareableWindow,
         cropped: CapturedImage,
         /// True when pixel bytes are already in BGRA8 order (avoids swap for Windows OCR).
         is_bgra: bool,
+        full_preview: Option<CapturedImage>,
     },
     /// The window is still active and produced no new frame since the previous tick.
     #[allow(dead_code)]
@@ -230,10 +232,11 @@ impl WindowCaptureSession {
     pub fn next_cropped_frame(
         &mut self,
         selection: NormalizedRect,
+        include_preview: bool,
     ) -> Result<CaptureTick, CaptureError> {
         #[cfg(target_os = "windows")]
         {
-            self.inner.next_cropped_frame(selection)
+            self.inner.next_cropped_frame(selection, include_preview)
         }
         #[cfg(not(target_os = "windows"))]
         {
@@ -250,6 +253,11 @@ impl WindowCaptureSession {
                 window: frame.window,
                 cropped,
                 is_bgra: false,
+                full_preview: if include_preview {
+                    Some(frame.image)
+                } else {
+                    None
+                },
             })
         }
     }

@@ -171,6 +171,7 @@ struct WorkshopApp {
     preview_generation: Arc<AtomicU64>,
     pack_generation: Arc<AtomicU64>,
     cursor_reset_gen: Arc<AtomicU64>,
+    preview_refresh_requested: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
 
     preview_texture: Option<TextureHandle>,
@@ -187,6 +188,7 @@ impl WorkshopApp {
             preview_generation: Arc::new(AtomicU64::new(0)),
             pack_generation: Arc::new(AtomicU64::new(0)),
             cursor_reset_gen: Arc::new(AtomicU64::new(0)),
+            preview_refresh_requested: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             preview_texture: None,
             drag_start: None,
@@ -342,16 +344,21 @@ impl WorkshopApp {
     fn refresh_preview(&mut self) {
         let window_id = {
             let mut s = self.shared.lock().unwrap();
-            if s.is_running {
-                s.status_text = "运行中不能刷新预览，请先停止。".to_string();
-                s.status_kind = StatusKind::Warning;
-                return;
-            }
             let Some(win_id) = s.selected_window.as_ref().map(|w| w.id) else {
                 s.status_text = "请先选择游戏窗口。".to_string();
                 s.status_kind = StatusKind::Warning;
                 return;
             };
+            if s.is_preview_loading {
+                return;
+            }
+            if s.is_running {
+                // Reuse the active persistent capture session (zero extra WGC sessions,
+                // no flickering, and playback continues uninterrupted).
+                s.is_preview_loading = true;
+                self.preview_refresh_requested.store(true, Ordering::SeqCst);
+                return;
+            }
             s.is_preview_loading = true;
             s.status_text = "正在截取窗口静态预览…".to_string();
             s.status_kind = StatusKind::Working;
@@ -489,11 +496,13 @@ impl WorkshopApp {
         };
 
         self.stop_flag.store(false, Ordering::SeqCst);
+        self.preview_refresh_requested.store(false, Ordering::SeqCst);
         let token = self.run_generation.fetch_add(1, Ordering::SeqCst) + 1;
 
         let shared = Arc::clone(&self.shared);
         let run_gen = Arc::clone(&self.run_generation);
         let cursor_reset = Arc::clone(&self.cursor_reset_gen);
+        let preview_req = Arc::clone(&self.preview_refresh_requested);
         let stop_flag = Arc::clone(&self.stop_flag);
         let ctx = self.ctx.clone();
 
@@ -506,6 +515,7 @@ impl WorkshopApp {
                 shared,
                 run_gen,
                 cursor_reset,
+                preview_req,
                 stop_flag,
                 ctx,
             );
@@ -524,9 +534,14 @@ impl WorkshopApp {
 
     fn stop_with_reason(&mut self, reason: Option<&str>, kind: StatusKind) {
         self.stop_flag.store(true, Ordering::SeqCst);
+        self.preview_refresh_requested.store(false, Ordering::SeqCst);
         self.run_generation.fetch_add(1, Ordering::SeqCst);
         let mut s = self.shared.lock().unwrap();
+        let was_running = s.is_running;
         s.is_running = false;
+        if was_running {
+            s.is_preview_loading = false;
+        }
         s.last_matched_file.clear();
         s.cursor_order = None;
         if let Some(msg) = reason {
@@ -572,6 +587,7 @@ fn run_capture_loop(
     shared: Arc<Mutex<SharedState>>,
     run_gen: Arc<AtomicU64>,
     cursor_reset: Arc<AtomicU64>,
+    preview_refresh_requested: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     ctx: egui::Context,
 ) {
@@ -585,11 +601,13 @@ fn run_capture_loop(
 
     let stop_with_error = |msg: String, is_perm: bool, audio: &mut VoiceAudioPlayer| {
         audio.stop();
+        preview_refresh_requested.store(false, Ordering::SeqCst);
         if run_gen.load(Ordering::SeqCst) != token {
             return;
         }
         let mut s = shared.lock().unwrap();
         s.is_running = false;
+        s.is_preview_loading = false;
         s.last_matched_file.clear();
         s.cursor_order = None;
         if is_perm {
@@ -616,6 +634,7 @@ fn run_capture_loop(
 
     let mut last_frame_hash: Option<(u32, u32, u64)> = None;
     let mut last_resolution: Option<(String, bool, SubtitleResolution)> = None;
+    let mut preview_unchanged_retries: u8 = 0;
 
     while is_active() {
         let tick_start = Instant::now();
@@ -639,7 +658,8 @@ fn run_capture_loop(
             }
         }
 
-        let tick = match session.next_cropped_frame(selection) {
+        let want_preview = preview_refresh_requested.load(Ordering::SeqCst);
+        let tick = match session.next_cropped_frame(selection, want_preview) {
             Ok(t) => t,
             Err(err) => {
                 if is_active() {
@@ -658,11 +678,26 @@ fn run_capture_loop(
 
         let (ocr_preview, has_text, resolution) = match tick {
             platform::CaptureTick::Unchanged { window } => {
+                let mut need_repaint = false;
                 {
                     let mut s = shared.lock().unwrap();
                     if s.selected_window.as_ref().map(|w| w.id) == Some(window.id) {
                         s.selected_window = Some(window);
                     }
+                    if want_preview {
+                        preview_unchanged_retries = preview_unchanged_retries.saturating_add(1);
+                        if preview_unchanged_retries >= 3 {
+                            preview_refresh_requested.store(false, Ordering::SeqCst);
+                            preview_unchanged_retries = 0;
+                            s.is_preview_loading = false;
+                            need_repaint = true;
+                        }
+                    } else {
+                        preview_unchanged_retries = 0;
+                    }
+                }
+                if need_repaint {
+                    ctx.request_repaint();
                 }
                 match last_resolution.clone() {
                     Some(cached) => cached,
@@ -676,12 +711,31 @@ fn run_capture_loop(
                 window,
                 cropped,
                 is_bgra,
+                full_preview,
             } => {
+                let mut preview_updated = false;
                 {
                     let mut s = shared.lock().unwrap();
                     if s.selected_window.as_ref().map(|w| w.id) == Some(window.id) {
                         s.selected_window = Some(window);
                     }
+                    if let Some(preview_img) = full_preview {
+                        preview_refresh_requested.store(false, Ordering::SeqCst);
+                        preview_unchanged_retries = 0;
+                        s.preview_size = Some((preview_img.width, preview_img.height));
+                        s.pending_preview = Some(preview_img);
+                        s.has_preview = true;
+                        s.is_preview_loading = false;
+                        preview_updated = true;
+                    } else if want_preview {
+                        preview_refresh_requested.store(false, Ordering::SeqCst);
+                        preview_unchanged_retries = 0;
+                        s.is_preview_loading = false;
+                        preview_updated = true;
+                    }
+                }
+                if preview_updated {
+                    ctx.request_repaint();
                 }
 
                 let frame_sig = (
@@ -1172,10 +1226,13 @@ impl eframe::App for WorkshopApp {
                         }
                         if ui
                             .add_enabled(
-                                !snapshot.is_running
-                                    && snapshot.selected_window.is_some()
+                                snapshot.selected_window.is_some()
                                     && !snapshot.is_preview_loading,
-                                egui::Button::new("刷新预览"),
+                                egui::Button::new(if snapshot.is_preview_loading {
+                                    "刷新中…"
+                                } else {
+                                    "刷新预览"
+                                }),
                             )
                             .clicked()
                         {
@@ -1351,16 +1408,29 @@ impl eframe::App for WorkshopApp {
                         }
 
                         if snapshot.is_running {
-                            painter.rect_filled(
-                                canvas_rect,
-                                Rounding::same(8.0),
-                                Color32::from_rgba_unmultiplied(0, 0, 0, 60),
+                            let badge_text = if snapshot.is_preview_loading {
+                                "运行中 · 正在刷新预览…"
+                            } else {
+                                "运行中（停止后可重新框选，可随时点“刷新预览”查看当前画面）"
+                            };
+                            let galley = painter.layout_no_wrap(
+                                badge_text.to_string(),
+                                egui::FontId::proportional(12.0),
+                                Color32::WHITE,
                             );
-                            painter.text(
-                                canvas_rect.center(),
-                                egui::Align2::CENTER_CENTER,
-                                "运行中，停止后可重新框选",
-                                egui::FontId::proportional(14.0),
+                            let badge_size = galley.size() + Vec2::new(16.0, 8.0);
+                            let badge_rect = Rect::from_center_size(
+                                Pos2::new(canvas_rect.center().x, canvas_rect.min.y + 18.0),
+                                badge_size,
+                            );
+                            painter.rect_filled(
+                                badge_rect,
+                                Rounding::same(6.0),
+                                Color32::from_rgba_unmultiplied(0, 0, 0, 150),
+                            );
+                            painter.galley(
+                                badge_rect.min + Vec2::new(8.0, 4.0),
+                                galley,
                                 Color32::WHITE,
                             );
                         } else if snapshot.is_preview_loading {

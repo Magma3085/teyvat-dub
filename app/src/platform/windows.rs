@@ -242,7 +242,10 @@ struct WgcState {
 }
 
 enum WgcRead {
-    Image(CapturedImage),
+    Image {
+        image: CapturedImage,
+        full_preview: Option<CapturedImage>,
+    },
     Unchanged,
 }
 
@@ -326,12 +329,21 @@ impl WgcState {
         &mut self,
         crop: Option<NormalizedRect>,
         keep_bgra: bool,
+        include_full_preview: bool,
     ) -> Result<WgcRead, String> {
-        // First tick waits up to 1.5s for the initial frame; subsequent ticks
-        // immediately grab whatever new frame arrived or signal Unchanged when
-        // the window produced no visual update.
-        let frame_opt = if !self.has_received_frame {
-            let deadline = Instant::now() + Duration::from_millis(1500);
+        // First tick waits up to 1.5s for the initial frame; if the user explicitly
+        // asked for a live preview snapshot, wait briefly (up to 120ms) for a fresh
+        // frame; otherwise grab whatever new frame arrived or signal Unchanged.
+        let wait_ms = if !self.has_received_frame {
+            Some(1500)
+        } else if include_full_preview {
+            Some(120)
+        } else {
+            None
+        };
+
+        let frame_opt = if let Some(timeout_ms) = wait_ms {
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
             let mut guard = self
                 .slot
                 .latest
@@ -346,7 +358,7 @@ impl WgcState {
                     .slot
                     .ready
                     .wait_timeout(guard, deadline - now)
-                    .map_err(|_| "WGC 等待首帧失败".to_string())?;
+                    .map_err(|_| "WGC 等待帧失败".to_string())?;
                 guard = g;
             }
             guard.take()
@@ -371,20 +383,35 @@ impl WgcState {
             && (content_size.Width != self.pool_size.Width
                 || content_size.Height != self.pool_size.Height);
 
-        let image_result = (|| -> Result<CapturedImage, String> {
+        let image_result = (|| -> Result<(CapturedImage, Option<CapturedImage>), String> {
             let surface = frame.Surface().map_err(|e| e.to_string())?;
             let access: IDirect3DDxgiInterfaceAccess =
                 surface.cast().map_err(|e| e.to_string())?;
             let texture: ID3D11Texture2D =
                 unsafe { access.GetInterface() }.map_err(|e| e.to_string())?;
-            read_texture_region(
+            let primary = read_texture_region(
                 &self.d3d_device,
                 &self.d3d_context,
                 &texture,
                 &mut self.staging,
                 crop,
                 keep_bgra,
-            )
+            )?;
+            let full_preview = if include_full_preview && crop.is_some() {
+                let mut preview_staging = None;
+                read_texture_region(
+                    &self.d3d_device,
+                    &self.d3d_context,
+                    &texture,
+                    &mut preview_staging,
+                    None,
+                    false,
+                )
+                .ok()
+            } else {
+                None
+            };
+            Ok((primary, full_preview))
         })();
         let _ = frame.Close();
 
@@ -398,9 +425,12 @@ impl WgcState {
             );
         }
 
-        let img = image_result?;
+        let (image, full_preview) = image_result?;
         self.has_received_frame = true;
-        Ok(WgcRead::Image(img))
+        Ok(WgcRead::Image {
+            image,
+            full_preview,
+        })
     }
 }
 
@@ -437,8 +467,8 @@ impl PersistentCaptureSession {
             inspect_window(self.hwnd, self.own_pid, false).ok_or(CaptureError::WindowUnavailable)?;
 
         if let Some(wgc) = self.wgc.as_mut() {
-            match wgc.take_latest_image(None, false) {
-                Ok(WgcRead::Image(image)) => return Ok(CaptureFrame { window, image }),
+            match wgc.take_latest_image(None, false, false) {
+                Ok(WgcRead::Image { image, .. }) => return Ok(CaptureFrame { window, image }),
                 Ok(WgcRead::Unchanged) => {}
                 Err(_) => {
                     self.wgc = None;
@@ -453,20 +483,45 @@ impl PersistentCaptureSession {
     pub fn next_cropped_frame(
         &mut self,
         selection: NormalizedRect,
+        include_preview: bool,
     ) -> Result<CaptureTick, CaptureError> {
         let window =
             inspect_window(self.hwnd, self.own_pid, false).ok_or(CaptureError::WindowUnavailable)?;
 
         if let Some(wgc) = self.wgc.as_mut() {
-            match wgc.take_latest_image(Some(selection), true) {
-                Ok(WgcRead::Image(cropped)) => {
+            match wgc.take_latest_image(Some(selection), true, include_preview) {
+                Ok(WgcRead::Image {
+                    image: cropped,
+                    full_preview,
+                }) => {
                     return Ok(CaptureTick::Frame {
                         window,
                         cropped,
                         is_bgra: true,
+                        full_preview,
                     });
                 }
-                Ok(WgcRead::Unchanged) => return Ok(CaptureTick::Unchanged { window }),
+                Ok(WgcRead::Unchanged) => {
+                    if include_preview {
+                        if let Ok(full) =
+                            capture_window_print_window(self.hwnd, window.width, window.height)
+                        {
+                            if let Some(rect) =
+                                crop_geometry::pixel_crop_rect(selection, full.width, full.height)
+                            {
+                                if let Some(cropped) = full.crop(rect) {
+                                    return Ok(CaptureTick::Frame {
+                                        window,
+                                        cropped,
+                                        is_bgra: false,
+                                        full_preview: Some(full),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    return Ok(CaptureTick::Unchanged { window });
+                }
                 Err(_) => {
                     self.wgc = None;
                 }
@@ -483,6 +538,7 @@ impl PersistentCaptureSession {
             window,
             cropped,
             is_bgra: false,
+            full_preview: if include_preview { Some(full) } else { None },
         })
     }
 }
