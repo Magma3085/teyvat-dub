@@ -24,6 +24,8 @@ pub struct PlayerIndex {
 pub struct VoiceEntry {
     pub id: String,
     pub file: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order: Option<u32>,
     pub signatures: Vec<VoiceSignature>,
 }
 
@@ -32,7 +34,60 @@ pub struct LoadedVoiceEntry {
     pub id: String,
     pub file: String,
     pub path: PathBuf,
+    pub order: Option<u32>,
     pub signatures: Vec<VoiceSignature>,
+}
+
+/// Asymmetric progression window centered around the last played entry order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrderWindow {
+    pub anchor: u32,
+    pub back: u32,
+    pub forward: u32,
+}
+
+impl OrderWindow {
+    pub fn contains(self, order: u32) -> bool {
+        let min_order = self.anchor.saturating_sub(self.back);
+        let max_order = self.anchor.saturating_add(self.forward);
+        order >= min_order && order <= max_order
+    }
+
+    /// Weighted distance preferring forward progression over backward jumps.
+    pub fn weighted_distance(self, order: u32) -> u32 {
+        if order >= self.anchor {
+            order - self.anchor
+        } else {
+            (self.anchor - order).saturating_mul(2)
+        }
+    }
+}
+
+/// Infers a sequential playback order from a pack-relative audio filename,
+/// e.g. `Genshin/packs/BV1UDyCzAEY8/audio/0279.mp3` -> Some(279)
+/// or `audio/0012_ab34cd56.mp3` -> Some(12).
+pub fn infer_order_from_file(relative_path: &str) -> Option<u32> {
+    let file_name = relative_path.rsplit('/').next()?;
+    let stem = file_name
+        .strip_suffix(".mp3")
+        .or_else(|| file_name.strip_suffix(".MP3"))
+        .unwrap_or(file_name);
+    let leading_digits: String = stem.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if !leading_digits.is_empty() {
+        return leading_digits.parse::<u32>().ok();
+    }
+    let trailing_digits: String = stem
+        .chars()
+        .rev()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    if !trailing_digits.is_empty() {
+        return trailing_digits.parse::<u32>().ok();
+    }
+    None
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +106,7 @@ struct IndexKey {
 #[derive(Debug, Clone)]
 struct NgramSignatureMeta {
     entry_id: String,
+    order: Option<u32>,
     ngram_count: usize,
 }
 
@@ -63,6 +119,7 @@ pub struct VoiceMatcher {
     deletion_by_result: HashMap<IndexKey, BTreeSet<String>>,
     ngram_posting: HashMap<u64, Vec<usize>>,
     ngram_sigs: Vec<NgramSignatureMeta>,
+    order_by_id: HashMap<String, u32>,
     max_signature_len: usize,
 }
 
@@ -73,9 +130,13 @@ impl VoiceMatcher {
         let mut deletion_by_result: HashMap<IndexKey, BTreeSet<String>> = HashMap::new();
         let mut ngram_posting: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut ngram_sigs: Vec<NgramSignatureMeta> = Vec::new();
+        let mut order_by_id: HashMap<String, u32> = HashMap::new();
         let mut max_signature_len = 0usize;
 
         for entry in entries {
+            if let Some(order) = entry.order {
+                order_by_id.insert(entry.id.clone(), order);
+            }
             for sig in &entry.signatures {
                 max_signature_len = max_signature_len.max(sig.length);
                 exact_by_digest
@@ -111,6 +172,7 @@ impl VoiceMatcher {
                     }
                     ngram_sigs.push(NgramSignatureMeta {
                         entry_id: entry.id.clone(),
+                        order: entry.order,
                         ngram_count: parsed_count,
                     });
                 }
@@ -123,7 +185,49 @@ impl VoiceMatcher {
             deletion_by_result,
             ngram_posting,
             ngram_sigs,
+            order_by_id,
             max_signature_len,
+        }
+    }
+
+    /// Resolves a multi-identity tie using proximity to the active sequence
+    /// cursor. Returns a unique winner only when at least one candidate lies
+    /// inside `window` and the closest candidate strictly beats the runner-up.
+    pub fn disambiguate_by_window(
+        &self,
+        identities: &BTreeSet<String>,
+        window: OrderWindow,
+    ) -> Option<String> {
+        let mut in_window: Vec<(&str, u32)> = identities
+            .iter()
+            .filter_map(|id| {
+                let order = *self.order_by_id.get(id)?;
+                if window.contains(order) {
+                    Some((id.as_str(), window.weighted_distance(order)))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        if in_window.is_empty() {
+            return None;
+        }
+        in_window.sort_by_key(|&(_, dist)| dist);
+        if in_window.len() == 1 || in_window[0].1 < in_window[1].1 {
+            Some(in_window[0].0.to_string())
+        } else {
+            None
+        }
+    }
+
+    fn entry_in_window(&self, id: &str, window: Option<OrderWindow>) -> bool {
+        match window {
+            None => true,
+            Some(w) => self
+                .order_by_id
+                .get(id)
+                .map(|&order| w.contains(order))
+                .unwrap_or(false),
         }
     }
 
@@ -138,33 +242,40 @@ impl VoiceMatcher {
         }
     }
 
-    /// Tier-1 fuzzy lookup via 1-scalar deletion hashes:
-    /// - For length == 7: checks only missing-1-scalar against length-8 references.
-    /// - For length >= 8: covers one extra, one missing, one substituted scalar,
-    ///   or one deletion + one insertion of equal length.
-    pub fn fuzzy_resolution(&self, normalized: &str) -> MatchResolution {
+    /// Tier-1 fuzzy lookup via 1-scalar deletion hashes.
+    /// When `window` is `Some`, restricts hits to nearby entries and safely
+    /// lowers the minimum candidate length from 7/8 down to 5 scalars.
+    pub fn fuzzy_resolution_in_window(
+        &self,
+        normalized: &str,
+        window: Option<OrderWindow>,
+    ) -> MatchResolution {
         if normalized.is_empty() {
             return MatchResolution::None;
         }
         let chars: Vec<char> = normalized.chars().collect();
         let length = chars.len();
-        if length < 7 || length > self.max_signature_len + 1 {
+        let min_len = if window.is_some() { 5 } else { 7 };
+        if length < min_len || length > self.max_signature_len + 1 {
             return MatchResolution::None;
         }
 
         let full_digest = text_normalizer::digest_normalized(normalized);
         let mut identities = BTreeSet::new();
 
-        // Candidate is missing one scalar: a longer reference (len >= 8) loses one scalar
-        // and becomes the candidate full text.
         if let Some(ids) = self.deletion_by_result.get(&IndexKey {
             digest: full_digest,
             length,
         }) {
-            identities.extend(ids.iter().cloned());
+            for id in ids {
+                if self.entry_in_window(id, window) {
+                    identities.insert(id.clone());
+                }
+            }
         }
 
-        if length >= 8 {
+        let min_del_len = if window.is_some() { 5 } else { 8 };
+        if length >= min_del_len {
             let mut candidate_deletions = HashSet::with_capacity(length);
             let mut buf = String::with_capacity(normalized.len());
             for skip in 0..length {
@@ -183,10 +294,18 @@ impl VoiceMatcher {
                     length: length - 1,
                 };
                 if let Some(ids) = self.exact_by_digest_length.get(&key) {
-                    identities.extend(ids.iter().cloned());
+                    for id in ids {
+                        if self.entry_in_window(id, window) {
+                            identities.insert(id.clone());
+                        }
+                    }
                 }
                 if let Some(ids) = self.deletion_by_result.get(&key) {
-                    identities.extend(ids.iter().cloned());
+                    for id in ids {
+                        if self.entry_in_window(id, window) {
+                            identities.insert(id.clone());
+                        }
+                    }
                 }
             }
         }
@@ -194,17 +313,24 @@ impl VoiceMatcher {
         resolution_for(&identities)
     }
 
-    /// Tier-2 fuzzy lookup for long OCR candidates (length >= 14):
-    /// deletes two scalars from the candidate to recover from 2 extra noise
-    /// characters (matching exact ref) or 1 extra + 1 substituted character
-    /// (matching ref 1-deletion). Still requires a unique identity.
-    pub fn fuzzy_resolution_tier2(&self, normalized: &str) -> MatchResolution {
+    pub fn fuzzy_resolution(&self, normalized: &str) -> MatchResolution {
+        self.fuzzy_resolution_in_window(normalized, None)
+    }
+
+    /// Tier-2 fuzzy lookup via 2-scalar deletions.
+    /// In local window mode, starts at length >= 10; globally starts at >= 14.
+    pub fn fuzzy_resolution_tier2_in_window(
+        &self,
+        normalized: &str,
+        window: Option<OrderWindow>,
+    ) -> MatchResolution {
         if normalized.is_empty() {
             return MatchResolution::None;
         }
         let chars: Vec<char> = normalized.chars().collect();
         let length = chars.len();
-        if length < 14 || length > self.max_signature_len + 2 {
+        let min_len = if window.is_some() { 10 } else { 14 };
+        if length < min_len || length > self.max_signature_len + 2 {
             return MatchResolution::None;
         }
 
@@ -230,10 +356,18 @@ impl VoiceMatcher {
                     length: target_len,
                 };
                 if let Some(ids) = self.exact_by_digest_length.get(&key) {
-                    identities.extend(ids.iter().cloned());
+                    for id in ids {
+                        if self.entry_in_window(id, window) {
+                            identities.insert(id.clone());
+                        }
+                    }
                 }
                 if let Some(ids) = self.deletion_by_result.get(&key) {
-                    identities.extend(ids.iter().cloned());
+                    for id in ids {
+                        if self.entry_in_window(id, window) {
+                            identities.insert(id.clone());
+                        }
+                    }
                 }
             }
         }
@@ -241,18 +375,27 @@ impl VoiceMatcher {
         resolution_for(&identities)
     }
 
+    #[allow(dead_code)]
+    pub fn fuzzy_resolution_tier2(&self, normalized: &str) -> MatchResolution {
+        self.fuzzy_resolution_tier2_in_window(normalized, None)
+    }
+
     /// Tier-3 4-gram shingle overlap lookup for packs that include `ngrams`.
-    /// Tolerates multiple missing, extra, or substituted OCR characters (e.g.
-    /// dropped leading characters on bright backgrounds + trailing noise),
-    /// while requiring a high Dice/overlap score and a clear margin over the
-    /// runner-up to prevent false triggers.
-    pub fn ngram_resolution(&self, normalized: &str) -> MatchResolution {
+    /// When `window` is `Some`, restricts search to nearby entries and uses a
+    /// slightly more forgiving similarity threshold (still guarded by a clear
+    /// minimum floor and runner-up margin to avoid mis-triggers on unindexed lines).
+    pub fn ngram_resolution_in_window(
+        &self,
+        normalized: &str,
+        window: Option<OrderWindow>,
+    ) -> MatchResolution {
         if self.ngram_posting.is_empty() {
             return MatchResolution::None;
         }
         let query_grams = text_normalizer::ngram4_hashes_u64(normalized);
         let q_len = query_grams.len();
-        if q_len < 4 {
+        let min_q_len = if window.is_some() { 3 } else { 4 };
+        if q_len < min_q_len {
             return MatchResolution::None;
         }
 
@@ -260,6 +403,15 @@ impl VoiceMatcher {
         for gram in &query_grams {
             if let Some(postings) = self.ngram_posting.get(gram) {
                 for &sig_idx in postings {
+                    if let Some(w) = window {
+                        let in_win = self.ngram_sigs[sig_idx]
+                            .order
+                            .map(|o| w.contains(o))
+                            .unwrap_or(false);
+                        if !in_win {
+                            continue;
+                        }
+                    }
                     *hit_counts.entry(sig_idx).or_insert(0) += 1;
                 }
             }
@@ -268,14 +420,16 @@ impl VoiceMatcher {
             return MatchResolution::None;
         }
 
-        // Aggregate best (dice_score, hits) per distinct entry_id.
+        let is_local = window.is_some();
         let mut best_by_entry: HashMap<&str, (f64, usize)> = HashMap::new();
         for (sig_idx, hits) in hit_counts {
             let meta = &self.ngram_sigs[sig_idx];
             if meta.ngram_count == 0 {
                 continue;
             }
-            let min_hits = if meta.ngram_count <= 6 || q_len <= 6 {
+            let min_hits = if is_local {
+                3
+            } else if meta.ngram_count <= 6 || q_len <= 6 {
                 3
             } else {
                 4
@@ -286,8 +440,11 @@ impl VoiceMatcher {
             let dice = (2.0 * hits as f64) / ((q_len + meta.ngram_count) as f64);
             let precision = hits as f64 / q_len as f64;
             let recall = hits as f64 / meta.ngram_count as f64;
-            let strong_enough =
-                dice >= 0.52 || (precision.max(recall) >= 0.72 && dice >= 0.44);
+            let strong_enough = if is_local {
+                dice >= 0.40 || (precision.max(recall) >= 0.62 && dice >= 0.34)
+            } else {
+                dice >= 0.52 || (precision.max(recall) >= 0.72 && dice >= 0.44)
+            };
             if !strong_enough {
                 continue;
             }
@@ -315,7 +472,9 @@ impl VoiceMatcher {
 
         let (top_id, top_dice, top_hits) = ranked[0];
         let (_, second_dice, second_hits) = ranked[1];
-        if top_dice >= second_dice + 0.14 && top_hits >= second_hits + 2 {
+        let min_dice_gap = if is_local { 0.10 } else { 0.14 };
+        let min_hits_gap = if is_local { 1 } else { 2 };
+        if top_dice >= second_dice + min_dice_gap && top_hits >= second_hits + min_hits_gap {
             MatchResolution::Unique(top_id.to_string())
         } else {
             let conflicted: BTreeSet<String> = ranked
@@ -325,6 +484,11 @@ impl VoiceMatcher {
                 .collect();
             MatchResolution::Ambiguous(conflicted)
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn ngram_resolution(&self, normalized: &str) -> MatchResolution {
+        self.ngram_resolution_in_window(normalized, None)
     }
 
     #[allow(dead_code)]

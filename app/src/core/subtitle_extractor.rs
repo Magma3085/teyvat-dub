@@ -1,6 +1,6 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 
-use crate::core::pack_model::{MatchResolution, VoicePack};
+use crate::core::pack_model::{MatchResolution, OrderWindow, VoicePack};
 use crate::core::text_normalizer;
 
 const SPEAKER_DELIMITERS: [char; 5] = ['：', ':', '﹕', ';', '；'];
@@ -301,14 +301,20 @@ pub struct SubtitleMatch {
     pub kind: SubtitleMatchKind,
     /// Normalized scalar length of the winning candidate.
     pub normalized_length: usize,
+    /// True when the match came from local-window proximity disambiguation or
+    /// local-window relaxed thresholds.
+    pub used_local_window: bool,
 }
 
 impl SubtitleMatch {
-    /// Clean exact matches on >= 6 scalars have negligible false-positive risk
-    /// and can trigger playback on the very first frame instead of waiting a
-    /// full extra poll cycle.
+    /// Clean unambiguous exact matches on >= 6 scalars have negligible
+    /// false-positive risk and can trigger playback on the very first frame.
+    /// Short lines, fuzzy matches, and cursor-disambiguated ties wait 2 frames.
     pub fn required_confirm_frames(&self) -> usize {
-        if self.kind == SubtitleMatchKind::Exact && self.normalized_length >= 6 {
+        if self.kind == SubtitleMatchKind::Exact
+            && !self.used_local_window
+            && self.normalized_length >= 6
+        {
             1
         } else {
             2
@@ -324,36 +330,117 @@ pub enum SubtitleResolution {
 }
 
 pub fn resolve_subtitle(lines: &[String], pack: &VoicePack) -> SubtitleResolution {
+    resolve_subtitle_with_cursor(lines, pack, None)
+}
+
+/// Three-stage matcher combining global exact authority, local sequence-window
+/// relaxed tolerance, and global strict fallback:
+///   1. Global exact match (ties disambiguated by cursor window [-10, +50]).
+///   2. Local window [-5, +25] relaxed fuzzy (1-diff >=5, 2-diff >=10, 4-gram >=0.40).
+///   3. Global strict fuzzy fallback (1-diff >=7/8, 2-diff >=14, 4-gram >=0.52),
+///      with ties disambiguated by cursor window [-10, +50].
+pub fn resolve_subtitle_with_cursor(
+    lines: &[String],
+    pack: &VoicePack,
+    cursor: Option<u32>,
+) -> SubtitleResolution {
     let candidates = candidates_from_lines(lines);
     if candidates.is_empty() {
         return SubtitleResolution::NoMatch;
     }
 
-    // Tier 0: Exact digest match
-    if let Some(res) = evaluate_tier(&candidates, pack, SubtitleMatchKind::Exact, |c| {
-        pack.matcher.exact_resolution(&c.normalized)
-    }) {
+    let disambig_window = cursor.map(|anchor| OrderWindow {
+        anchor,
+        back: 10,
+        forward: 50,
+    });
+
+    // Stage 1: Global Exact digest match (highest authority).
+    if let Some(res) = evaluate_tier(
+        &candidates,
+        pack,
+        SubtitleMatchKind::Exact,
+        disambig_window,
+        false,
+        |c| pack.matcher.exact_resolution(&c.normalized),
+    ) {
         return res;
     }
 
-    // Tier 1: 1-diff fuzzy match
-    if let Some(res) = evaluate_tier(&candidates, pack, SubtitleMatchKind::Fuzzy, |c| {
-        pack.matcher.fuzzy_resolution(&c.normalized)
-    }) {
-        return res;
+    // Stage 2: Local sequence window relaxed fuzzy (only when cursor is anchored).
+    if let Some(anchor) = cursor {
+        let local = OrderWindow {
+            anchor,
+            back: 5,
+            forward: 25,
+        };
+        if let Some(res) = evaluate_tier(
+            &candidates,
+            pack,
+            SubtitleMatchKind::Fuzzy,
+            Some(local),
+            true,
+            |c| pack.matcher.fuzzy_resolution_in_window(&c.normalized, Some(local)),
+        ) {
+            return res;
+        }
+        if let Some(res) = evaluate_tier(
+            &candidates,
+            pack,
+            SubtitleMatchKind::Fuzzy,
+            Some(local),
+            true,
+            |c| {
+                pack.matcher
+                    .fuzzy_resolution_tier2_in_window(&c.normalized, Some(local))
+            },
+        ) {
+            return res;
+        }
+        if let Some(res) = evaluate_tier(
+            &candidates,
+            pack,
+            SubtitleMatchKind::Fuzzy,
+            Some(local),
+            true,
+            |c| {
+                pack.matcher
+                    .ngram_resolution_in_window(&c.normalized, Some(local))
+            },
+        ) {
+            return res;
+        }
     }
 
-    // Tier 2: 2-diff fuzzy match for long candidates (>= 14 scalars)
-    if let Some(res) = evaluate_tier(&candidates, pack, SubtitleMatchKind::Fuzzy, |c| {
-        pack.matcher.fuzzy_resolution_tier2(&c.normalized)
-    }) {
+    // Stage 3: Global strict fuzzy fallback (initial anchor or large branch jump).
+    if let Some(res) = evaluate_tier(
+        &candidates,
+        pack,
+        SubtitleMatchKind::Fuzzy,
+        disambig_window,
+        false,
+        |c| pack.matcher.fuzzy_resolution(&c.normalized),
+    ) {
         return res;
     }
-
-    // Tier 3: 4-gram shingle overlap match (for v2 / ngram-enabled packs)
-    if let Some(res) = evaluate_tier(&candidates, pack, SubtitleMatchKind::Fuzzy, |c| {
-        pack.matcher.ngram_resolution(&c.normalized)
-    }) {
+    if let Some(res) = evaluate_tier(
+        &candidates,
+        pack,
+        SubtitleMatchKind::Fuzzy,
+        disambig_window,
+        false,
+        |c| pack.matcher.fuzzy_resolution_tier2_in_window(&c.normalized, None),
+    ) {
+        return res;
+    }
+    if let Some(res) = evaluate_tier(
+        &candidates,
+        pack,
+        SubtitleMatchKind::Fuzzy,
+        disambig_window,
+        false,
+        |c| pack.matcher.ngram_resolution_in_window(&c.normalized, None),
+    ) {
         return res;
     }
 
@@ -364,6 +451,8 @@ fn evaluate_tier(
     candidates: &[SubtitleCandidate],
     pack: &VoicePack,
     kind: SubtitleMatchKind,
+    disambig_window: Option<OrderWindow>,
+    in_local_window: bool,
     mut lookup: impl FnMut(&SubtitleCandidate) -> MatchResolution,
 ) -> Option<SubtitleResolution> {
     let mut identities = BTreeSet::new();
@@ -393,23 +482,42 @@ fn evaluate_tier(
     if identities.len() == 1 {
         let id = identities.iter().next().unwrap();
         if let Some(entry) = pack.entry(id) {
-            let (matched_text, normalized_length) = meta_by_id
-                .remove(id)
-                .unwrap_or_else(|| {
-                    (
-                        candidates[0].text.clone(),
-                        text_normalizer::scalar_count(&candidates[0].normalized),
-                    )
-                });
+            let (matched_text, normalized_length) = meta_by_id.remove(id).unwrap_or_else(|| {
+                (
+                    candidates[0].text.clone(),
+                    text_normalizer::scalar_count(&candidates[0].normalized),
+                )
+            });
             return Some(SubtitleResolution::Matched(SubtitleMatch {
                 entry_id: entry.id.clone(),
                 matched_text,
                 kind,
                 normalized_length,
+                used_local_window: in_local_window,
             }));
         }
     }
     if identities.len() > 1 {
+        if let Some(window) = disambig_window {
+            if let Some(winner_id) = pack.matcher.disambiguate_by_window(&identities, window) {
+                if let Some(entry) = pack.entry(&winner_id) {
+                    let (matched_text, normalized_length) =
+                        meta_by_id.remove(&winner_id).unwrap_or_else(|| {
+                            (
+                                candidates[0].text.clone(),
+                                text_normalizer::scalar_count(&candidates[0].normalized),
+                            )
+                        });
+                    return Some(SubtitleResolution::Matched(SubtitleMatch {
+                        entry_id: entry.id.clone(),
+                        matched_text,
+                        kind,
+                        normalized_length,
+                        used_local_window: true,
+                    }));
+                }
+            }
+        }
         return Some(SubtitleResolution::Ambiguous(identities));
     }
     None

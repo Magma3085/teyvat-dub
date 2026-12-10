@@ -7,7 +7,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::core::crop_geometry::{self, NormalizedRect, PixelRect, RectF, SubtitlePreset};
 use crate::core::ocr_grouping::{group_ocr_lines, OcrBox, OcrRawItem};
 use crate::core::pack_loader;
-use crate::core::pack_model::{PlayerIndex, VoiceEntry, VoicePack, VoiceSignature};
+use crate::core::pack_model::{
+    infer_order_from_file, PlayerIndex, VoiceEntry, VoicePack, VoiceSignature,
+};
 use crate::core::subtitle_extractor::{
     self, SubtitleMatchKind, SubtitleResolution,
 };
@@ -207,6 +209,7 @@ pub fn run_self_test() -> bool {
     test_matching(&mut ctx, &workspace);
     test_ambiguity(&mut ctx, &workspace);
     test_speaker_and_exact_priority(&mut ctx, &workspace);
+    test_cursor_window_matching(&mut ctx, &workspace);
     test_voice_gate(&mut ctx);
     test_geometry(&mut ctx);
     test_ocr_grouping(&mut ctx);
@@ -593,6 +596,193 @@ fn test_speaker_and_exact_priority(ctx: &mut TestContext, workspace: &Path) {
     }
 }
 
+fn test_cursor_window_matching(ctx: &mut TestContext, workspace: &Path) {
+    section("剧情顺序推断 / 局部窗口优先与消歧 / 全局兜底");
+
+    ctx.equal(
+        infer_order_from_file("audio/0279.mp3"),
+        Some(279),
+        "从四位数字文件名推断序号 0279.mp3 -> 279",
+    );
+    ctx.equal(
+        infer_order_from_file("Genshin/packs/TEST/audio/0012_ab34.mp3"),
+        Some(12),
+        "从带前缀数字的文件名推断序号 0012_ab34.mp3 -> 12",
+    );
+    ctx.equal(
+        infer_order_from_file("audio/no_digits_here.mp3"),
+        None,
+        "无前导数字的文件名返回 None",
+    );
+
+    // 1. 精确重复句在无锚点时保持歧义，有锚点时按窗口消歧且需 2 帧确认
+    if let Ok(dup_pack) = make_ordered_fixture(
+        "cursor-dup",
+        workspace,
+        &[
+            ("dup-early", "0616.mp3", "看来这里藏着不少秘密呢"),
+            ("dup-late", "1105.mp3", "看来这里藏着不少秘密呢"),
+        ],
+    ) {
+        let early_id = text_normalizer::digest("dup-early");
+        let late_id = text_normalizer::digest("dup-late");
+        let lines = vec!["看来这里藏着不少秘密呢".to_string()];
+
+        let without_cursor =
+            subtitle_extractor::resolve_subtitle_with_cursor(&lines, &dup_pack, None);
+        ctx.expect(
+            matches!(without_cursor, SubtitleResolution::Ambiguous(ref s) if s.len() == 2),
+            "无锚点时同文本双条目仍按歧义静音",
+        );
+
+        let near_early =
+            subtitle_extractor::resolve_subtitle_with_cursor(&lines, &dup_pack, Some(615));
+        ctx.expect(
+            matches!(
+                &near_early,
+                SubtitleResolution::Matched(m)
+                    if m.entry_id == early_id
+                        && m.kind == SubtitleMatchKind::Exact
+                        && m.used_local_window
+                        && m.required_confirm_frames() == 2
+            ),
+            "锚点在 #0615 时优先命中 #0616（标记窗口消歧并维持 2 帧确认）",
+        );
+
+        let near_late =
+            subtitle_extractor::resolve_subtitle_with_cursor(&lines, &dup_pack, Some(1100));
+        ctx.expect(
+            matches!(
+                &near_late,
+                SubtitleResolution::Matched(m)
+                    if m.entry_id == late_id
+                        && m.kind == SubtitleMatchKind::Exact
+                        && m.used_local_window
+            ),
+            "锚点在 #1100 时优先命中 #1105",
+        );
+    } else {
+        ctx.fail("锚点消歧测试准备失败");
+    }
+
+    // 2. 全局精确匹配权重大于局部窗口容错（防止跳转被附近相似句劫持）
+    if let Ok(jump_pack) = make_ordered_fixture(
+        "cursor-exact-over-local",
+        workspace,
+        &[
+            ("near-similar", "0282.mp3", "既然如此人类和她的漂浮随从报上名来"),
+            ("far-exact", "0900.mp3", "既然如此人类和她的漂浮随从报上名吧"),
+        ],
+    ) {
+        let far_id = text_normalizer::digest("far-exact");
+        let res = subtitle_extractor::resolve_subtitle_with_cursor(
+            &["既然如此，人类，和她的漂浮随从，报上名吧。".to_string()],
+            &jump_pack,
+            Some(280),
+        );
+        ctx.expect(
+            matches!(
+                &res,
+                SubtitleResolution::Matched(m)
+                    if m.entry_id == far_id
+                        && m.kind == SubtitleMatchKind::Exact
+                        && !m.used_local_window
+                        && m.required_confirm_frames() == 1
+            ),
+            "全局精确匹配压过局部窗口内的 1 字相似台词且允许 1 帧秒播",
+        );
+    } else {
+        ctx.fail("全局精确权威测试准备失败");
+    }
+
+    // 3. 局部窗口放宽容错：短句 1 错字 + 重度噪声 4-gram Dice ~0.44 + 跨章全局兜底
+    if let Ok(local_pack) = make_ordered_fixture(
+        "cursor-local-relaxed",
+        workspace,
+        &[
+            ("short-near", "0280.mp3", "快跟我过来吧"),
+            (
+                "noisy-near",
+                "0285.mp3",
+                "哼哼据说是一位带着兜帽又一头白发的神秘女士难道不是萨杜诺娃请来刺杀大公的刺客吗",
+            ),
+            ("far-fallback", "1500.mp3", "山谷深处回荡着古老的石箱歌谣"),
+        ],
+    ) {
+        let short_id = text_normalizer::digest("short-near");
+        let noisy_id = text_normalizer::digest("noisy-near");
+        let far_id = text_normalizer::digest("far-fallback");
+
+        // 6 字短句多出 1 处 OCR 杂字（7 字候选）：全局严格模式要求 >=8 字才做删除（拒绝），
+        // 局部窗口允许 >=5 字删除回退查精确哈希（命中且需 2 帧确认）
+        let short_ocr = vec!["快跟我过来了吧".to_string()];
+        let short_global =
+            subtitle_extractor::resolve_subtitle_with_cursor(&short_ocr, &local_pack, None);
+        ctx.equal(
+            short_global,
+            SubtitleResolution::NoMatch,
+            "6 字短句多 1 杂字在无锚点全局模式下拒绝防误播",
+        );
+        let short_local =
+            subtitle_extractor::resolve_subtitle_with_cursor(&short_ocr, &local_pack, Some(278));
+        ctx.expect(
+            matches!(
+                &short_local,
+                SubtitleResolution::Matched(m)
+                    if m.entry_id == short_id
+                        && m.kind == SubtitleMatchKind::Fuzzy
+                        && m.used_local_window
+                        && m.required_confirm_frames() == 2
+            ),
+            "6 字短句多 1 杂字在局部窗口内放宽命中且需 2 帧确认",
+        );
+
+        // 重度 OCR 噪声（5 处离散错字导致 4-gram Dice = 16/36 ≈ 0.444，落入 [0.40, 0.52)）：
+        // 全局严格模式拒绝，局部窗口 [-5, +25] 放宽阈值命中
+        let heavy_ocr = vec![
+            "哼哼据说是二位带着兜冒又一头白发的伸秘女士难道木是萨杜诺娃请莱刺杀大公的刺客吗"
+                .to_string(),
+        ];
+        let heavy_global =
+            subtitle_extractor::resolve_subtitle_with_cursor(&heavy_ocr, &local_pack, None);
+        ctx.equal(
+            heavy_global,
+            SubtitleResolution::NoMatch,
+            "重度 OCR 噪声（Dice ~0.44）在全局严格模式下拒绝",
+        );
+        let heavy_local =
+            subtitle_extractor::resolve_subtitle_with_cursor(&heavy_ocr, &local_pack, Some(280));
+        ctx.expect(
+            matches!(
+                &heavy_local,
+                SubtitleResolution::Matched(m)
+                    if m.entry_id == noisy_id
+                        && m.kind == SubtitleMatchKind::Fuzzy
+                        && m.used_local_window
+                        && m.required_confirm_frames() == 2
+            ),
+            "重度 OCR 噪声在局部窗口 [-5, +25] 内通过放宽 4-gram 阈值命中",
+        );
+
+        // 跨章大幅跳转：锚点 #0280，台词在 #1500（1 错字 >= 8 字）-> 局部未命中后自动回退全局严格匹配
+        let jump_ocr = vec!["山谷深处回荡着古老的石箱歌瑶".to_string()];
+        let jump_res =
+            subtitle_extractor::resolve_subtitle_with_cursor(&jump_ocr, &local_pack, Some(280));
+        ctx.expect(
+            matches!(
+                &jump_res,
+                SubtitleResolution::Matched(m)
+                    if m.entry_id == far_id
+                        && m.kind == SubtitleMatchKind::Fuzzy
+                        && !m.used_local_window
+            ),
+            "跨章大幅跳转时自动回退到全局严格容错匹配",
+        );
+    } else {
+        ctx.fail("局部窗口放宽与回退测试准备失败");
+    }
+}
+
 fn test_voice_gate(ctx: &mut TestContext) {
     section("2 帧确认 / 一句一次 / 新句打断 / 3 次缺失重置重播");
     let mut gate = VoiceGate::new();
@@ -934,6 +1124,7 @@ fn test_validation(ctx: &mut TestContext, workspace: &Path) {
         vec![VoiceEntry {
             id: "ABC".to_string(),
             file: "Genshin/packs/TEST/audio/x.mp3".to_string(),
+            order: None,
             signatures: vec![text_normalizer::make_signature("错误 ID 测试内容")],
         }],
     );
@@ -961,6 +1152,7 @@ fn test_validation(ctx: &mut TestContext, workspace: &Path) {
         vec![VoiceEntry {
             id: text_normalizer::digest("zero"),
             file: "zero.mp3".to_string(),
+            order: None,
             signatures: vec![VoiceSignature {
                 digest: text_normalizer::digest_normalized(""),
                 length: 0,
@@ -994,10 +1186,43 @@ fn make_fixture(
         voice_entries.push(VoiceEntry {
             id,
             file: relative,
+            order: None,
             signatures: vec![text_normalizer::make_signature(text)],
         });
     }
     write_index(&root, voice_entries)?;
+    pack_loader::load_voice_pack(&root).map_err(|e| e.to_string())
+}
+
+fn make_ordered_fixture(
+    name: &str,
+    workspace: &Path,
+    entries: &[(&str, &str, &str)],
+) -> Result<VoicePack, String> {
+    let root = workspace.join(name);
+    fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+    let mut voice_entries = Vec::with_capacity(entries.len());
+    for &(seed, filename, text) in entries {
+        let id = text_normalizer::digest(seed);
+        let relative = format!("Genshin/packs/TEST/audio/{filename}");
+        let file_path = join_relative(&root, &relative);
+        if let Some(parent) = file_path.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        fs::write(&file_path, b"ID3").map_err(|e| e.to_string())?;
+        voice_entries.push(VoiceEntry {
+            id,
+            file: relative,
+            order: None,
+            signatures: vec![text_normalizer::make_signature(text)],
+        });
+    }
+    let index = PlayerIndex {
+        version: 2,
+        entries: voice_entries,
+    };
+    let data = serde_json::to_vec_pretty(&index).map_err(|e| e.to_string())?;
+    fs::write(root.join("player-index.json"), data).map_err(|e| e.to_string())?;
     pack_loader::load_voice_pack(&root).map_err(|e| e.to_string())
 }
 
@@ -1013,6 +1238,7 @@ fn make_entry(seed: &str, file: &str, texts: &[&str]) -> VoiceEntry {
     VoiceEntry {
         id: text_normalizer::digest(seed),
         file: file.to_string(),
+        order: None,
         signatures: texts
             .iter()
             .map(|t| text_normalizer::make_signature(t))

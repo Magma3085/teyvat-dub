@@ -17,6 +17,7 @@ use crate::platform::{self, CapturedImage, ShareableWindow};
 
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(150);
 const RUNTIME_MISS_LIMIT: usize = 6; // ~900 ms at 150 ms interval
+const CURSOR_EXPIRY: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StatusKind {
@@ -62,6 +63,7 @@ struct SharedState {
     status_kind: StatusKind,
     last_ocr_text: String,
     last_matched_file: String,
+    cursor_order: Option<u32>,
     permission_needed: bool,
 }
 
@@ -90,6 +92,7 @@ impl Default for SharedState {
             status_kind: StatusKind::Idle,
             last_ocr_text: String::new(),
             last_matched_file: String::new(),
+            cursor_order: None,
             permission_needed: false,
         }
     }
@@ -167,6 +170,7 @@ struct WorkshopApp {
     run_generation: Arc<AtomicU64>,
     preview_generation: Arc<AtomicU64>,
     pack_generation: Arc<AtomicU64>,
+    cursor_reset_gen: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
 
     preview_texture: Option<TextureHandle>,
@@ -182,6 +186,7 @@ impl WorkshopApp {
             run_generation: Arc::new(AtomicU64::new(0)),
             preview_generation: Arc::new(AtomicU64::new(0)),
             pack_generation: Arc::new(AtomicU64::new(0)),
+            cursor_reset_gen: Arc::new(AtomicU64::new(0)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             preview_texture: None,
             drag_start: None,
@@ -476,8 +481,9 @@ impl WorkshopApp {
             s.permission_needed = false;
             s.last_matched_file.clear();
             s.last_ocr_text.clear();
+            s.cursor_order = None;
             s.status_text =
-                "正在运行：每 150 ms 识别字幕，精确命中秒播，容错命中 2 帧确认。".to_string();
+                "正在运行：每 150 ms 识别字幕，精确命中秒播，局部进度优先容错。".to_string();
             s.status_kind = StatusKind::Working;
             (pack, win_id, sel)
         };
@@ -487,6 +493,7 @@ impl WorkshopApp {
 
         let shared = Arc::clone(&self.shared);
         let run_gen = Arc::clone(&self.run_generation);
+        let cursor_reset = Arc::clone(&self.cursor_reset_gen);
         let stop_flag = Arc::clone(&self.stop_flag);
         let ctx = self.ctx.clone();
 
@@ -498,10 +505,21 @@ impl WorkshopApp {
                 selection,
                 shared,
                 run_gen,
+                cursor_reset,
                 stop_flag,
                 ctx,
             );
         });
+    }
+
+    fn reset_cursor(&mut self) {
+        self.cursor_reset_gen.fetch_add(1, Ordering::SeqCst);
+        let mut s = self.shared.lock().unwrap();
+        s.cursor_order = None;
+        if s.is_running {
+            s.status_text = "已重置进度锚点，将按全量语音包重新定位。".to_string();
+            s.status_kind = StatusKind::Working;
+        }
     }
 
     fn stop_with_reason(&mut self, reason: Option<&str>, kind: StatusKind) {
@@ -510,6 +528,7 @@ impl WorkshopApp {
         let mut s = self.shared.lock().unwrap();
         s.is_running = false;
         s.last_matched_file.clear();
+        s.cursor_order = None;
         if let Some(msg) = reason {
             s.status_text = msg.to_string();
             s.status_kind = kind;
@@ -552,11 +571,15 @@ fn run_capture_loop(
     selection: NormalizedRect,
     shared: Arc<Mutex<SharedState>>,
     run_gen: Arc<AtomicU64>,
+    cursor_reset: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     ctx: egui::Context,
 ) {
     let mut gate = VoiceGate::with_miss_limit(RUNTIME_MISS_LIMIT);
     let mut audio = VoiceAudioPlayer::new();
+    let mut cursor: Option<u32> = None;
+    let mut last_cursor_activity: Option<Instant> = None;
+    let mut seen_reset_gen = cursor_reset.load(Ordering::SeqCst);
 
     let is_active = || !stop_flag.load(Ordering::SeqCst) && run_gen.load(Ordering::SeqCst) == token;
 
@@ -568,6 +591,7 @@ fn run_capture_loop(
         let mut s = shared.lock().unwrap();
         s.is_running = false;
         s.last_matched_file.clear();
+        s.cursor_order = None;
         if is_perm {
             s.permission_needed = true;
         }
@@ -595,6 +619,25 @@ fn run_capture_loop(
 
     while is_active() {
         let tick_start = Instant::now();
+
+        let current_reset = cursor_reset.load(Ordering::SeqCst);
+        if current_reset != seen_reset_gen {
+            seen_reset_gen = current_reset;
+            cursor = None;
+            last_cursor_activity = None;
+            last_frame_hash = None;
+            last_resolution = None;
+        } else if let (Some(_), Some(last_at)) = (cursor, last_cursor_activity) {
+            if last_at.elapsed() >= CURSOR_EXPIRY {
+                cursor = None;
+                last_cursor_activity = None;
+                let mut s = shared.lock().unwrap();
+                if s.cursor_order.is_some() {
+                    s.cursor_order = None;
+                    ctx.request_repaint();
+                }
+            }
+        }
 
         let tick = match session.next_cropped_frame(selection) {
             Ok(t) => t,
@@ -660,6 +703,7 @@ fn run_capture_loop(
                         cropped.height,
                         is_bgra,
                         &pack,
+                        cursor,
                     );
                     let (ocr_preview, has_text, resolution) = match recognized {
                         Ok(res) => res,
@@ -815,23 +859,37 @@ fn run_capture_loop(
                             stop_with_error(format!("本地音频播放失败：{err}"), false, &mut audio);
                             return;
                         }
-                        let kind = match matched.kind {
-                            SubtitleMatchKind::Exact => "精确匹配",
-                            SubtitleMatchKind::Fuzzy => "容错匹配",
+                        if let Some(ord) = entry.order {
+                            cursor = Some(ord);
+                            last_cursor_activity = Some(Instant::now());
+                        }
+                        let kind = match (matched.kind, matched.used_local_window) {
+                            (SubtitleMatchKind::Exact, true) => "精确匹配（进度消歧）",
+                            (SubtitleMatchKind::Exact, false) => "精确匹配",
+                            (SubtitleMatchKind::Fuzzy, true) => "局部窗口容错匹配",
+                            (SubtitleMatchKind::Fuzzy, false) => "全量容错匹配",
                         };
                         let msg = format!("{kind}，正在播放：{}", entry.file);
                         let mut s = shared.lock().unwrap();
-                        update_ui(
+                        let mut changed = update_ui(
                             &mut s,
                             Some(&ocr_preview),
                             &msg,
                             StatusKind::Playing,
                             Some(Some(&entry.file)),
-                        )
+                        );
+                        if s.cursor_order != cursor {
+                            s.cursor_order = cursor;
+                            changed = true;
+                        }
+                        changed
                     }
                     VoiceGateAction::None => {
                         let mut s = shared.lock().unwrap();
                         if gate.held_entry_id() == Some(matched.entry_id.as_str()) {
+                            if cursor.is_some() {
+                                last_cursor_activity = Some(Instant::now());
+                            }
                             let msg = format!("同一字幕保持中，不重复播放：{}", entry.file);
                             update_ui(
                                 &mut s,
@@ -883,6 +941,7 @@ fn recognize_with_white_enhancement(
     height: u32,
     is_bgra: bool,
     pack: &VoicePack,
+    cursor: Option<u32>,
 ) -> Result<(String, bool, SubtitleResolution), String> {
     let mut enhanced_fallback: Option<(String, bool, SubtitleResolution)> = None;
 
@@ -898,7 +957,7 @@ fn recognize_with_white_enhancement(
             } else {
                 texts.join(" / ")
             };
-            let res = subtitle_extractor::resolve_subtitle(&texts, pack);
+            let res = subtitle_extractor::resolve_subtitle_with_cursor(&texts, pack, cursor);
             if matches!(res, SubtitleResolution::Matched(_)) {
                 return Ok((preview, has_text, res));
             }
@@ -916,7 +975,7 @@ fn recognize_with_white_enhancement(
     } else {
         raw_texts.join(" / ")
     };
-    let raw_res = subtitle_extractor::resolve_subtitle(&raw_texts, pack);
+    let raw_res = subtitle_extractor::resolve_subtitle_with_cursor(&raw_texts, pack, cursor);
     if matches!(raw_res, SubtitleResolution::Matched(_)) || raw_has_text {
         return Ok((raw_preview, raw_has_text, raw_res));
     }
@@ -979,6 +1038,7 @@ impl eframe::App for WorkshopApp {
                 status_kind: s.status_kind,
                 last_ocr_text: s.last_ocr_text.clone(),
                 last_matched_file: s.last_matched_file.clone(),
+                cursor_order: s.cursor_order,
                 permission_needed: s.permission_needed,
             }
         };
@@ -990,6 +1050,7 @@ impl eframe::App for WorkshopApp {
         let mut want_refresh_preview = false;
         let mut want_clear_selection = false;
         let mut want_preset: Option<SubtitlePreset> = None;
+        let mut want_reset_cursor = false;
         let mut want_start = false;
         let mut want_stop = false;
         let mut picked_window: Option<ShareableWindow> = None;
@@ -1363,6 +1424,20 @@ impl eframe::App for WorkshopApp {
                             .monospace(),
                         );
                     }
+                    if let Some(order) = snapshot.cursor_order {
+                        ui.horizontal(|ui| {
+                            ui.small(
+                                egui::RichText::new(format!(
+                                    "当前进度锚点：#{order:04}（优先匹配附近台词）"
+                                ))
+                                .monospace()
+                                .weak(),
+                            );
+                            if ui.small_button("重置进度").clicked() {
+                                want_reset_cursor = true;
+                            }
+                        });
+                    }
                 });
             });
         });
@@ -1489,6 +1564,9 @@ impl eframe::App for WorkshopApp {
         if let Some(preset) = want_preset {
             self.apply_preset(preset);
         }
+        if want_reset_cursor {
+            self.reset_cursor();
+        }
         if let Some(norm) = new_selection {
             self.update_selection(Some(norm));
         }
@@ -1537,6 +1615,7 @@ struct UiSnapshot {
     status_kind: StatusKind,
     last_ocr_text: String,
     last_matched_file: String,
+    cursor_order: Option<u32>,
     permission_needed: bool,
 }
 

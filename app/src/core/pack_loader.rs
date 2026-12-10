@@ -3,7 +3,7 @@ use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::core::pack_model::{LoadedVoiceEntry, PlayerIndex, VoicePack};
+use crate::core::pack_model::{infer_order_from_file, LoadedVoiceEntry, PlayerIndex, VoicePack};
 use crate::core::text_normalizer;
 
 pub const INDEX_FILE_NAME: &str = "player-index.json";
@@ -148,10 +148,12 @@ pub fn load_voice_pack(root: &Path) -> Result<VoicePack, PackValidationError> {
         }
 
         let resolved_file = resolve_file(&entry.file, &canonical_root, entry_index)?;
+        let order = entry.order.or_else(|| infer_order_from_file(&entry.file));
         loaded_entries.push(LoadedVoiceEntry {
             id: entry.id,
             file: entry.file,
             path: resolved_file,
+            order,
             signatures: entry.signatures,
         });
     }
