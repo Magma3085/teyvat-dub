@@ -26,6 +26,8 @@ pub struct VoiceEntry {
     pub file: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub order: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_time_sec: Option<f64>,
     pub signatures: Vec<VoiceSignature>,
 }
 
@@ -35,6 +37,7 @@ pub struct LoadedVoiceEntry {
     pub file: String,
     pub path: PathBuf,
     pub order: Option<u32>,
+    pub video_time_sec: Option<f64>,
     pub signatures: Vec<VoiceSignature>,
 }
 
@@ -539,5 +542,47 @@ impl VoicePack {
 
     pub fn entry(&self, id: &str) -> Option<&LoadedVoiceEntry> {
         self.entry_by_id.get(id).map(|&idx| &self.entries[idx])
+    }
+
+    /// Returns a new `VoicePack` containing all existing entries plus `extra`
+    /// (deduplicated by `id`, sorted by `order` / `video_time_sec`). Used by
+    /// live Bilibili streaming parsing to hot-update the playback index.
+    pub fn with_merged_entries(&self, extra: Vec<LoadedVoiceEntry>) -> Self {
+        let mut by_id: HashMap<String, LoadedVoiceEntry> =
+            HashMap::with_capacity(self.entries.len() + extra.len());
+        for e in &self.entries {
+            by_id.insert(e.id.clone(), e.clone());
+        }
+        for e in extra {
+            by_id.insert(e.id.clone(), e);
+        }
+        let mut merged: Vec<LoadedVoiceEntry> = by_id.into_values().collect();
+        merged.sort_by(|a, b| {
+            let ta = a.video_time_sec.unwrap_or(f64::INFINITY);
+            let tb = b.video_time_sec.unwrap_or(f64::INFINITY);
+            ta.total_cmp(&tb)
+                .then_with(|| a.order.cmp(&b.order))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Self::new(self.root_path.clone(), merged)
+    }
+
+    /// Exports current entries into a standard `PlayerIndex` (v2) suitable for
+    /// persisting as `player-index.json`.
+    pub fn to_player_index(&self) -> PlayerIndex {
+        PlayerIndex {
+            version: 2,
+            entries: self
+                .entries
+                .iter()
+                .map(|e| VoiceEntry {
+                    id: e.id.clone(),
+                    file: e.file.clone(),
+                    order: e.order,
+                    video_time_sec: e.video_time_sec,
+                    signatures: e.signatures.clone(),
+                })
+                .collect(),
+        }
     }
 }

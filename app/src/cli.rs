@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::app_paths;
+use crate::bilibili_live;
 use crate::core::crop_geometry::{self, NormalizedRect, PixelRect, RectF, SubtitlePreset};
 use crate::core::ocr_grouping::{group_ocr_lines, OcrBox, OcrRawItem};
 use crate::core::pack_loader;
@@ -249,6 +250,7 @@ pub fn run_self_test() -> bool {
     test_ocr_grouping(&mut ctx);
     test_validation(&mut ctx, &workspace);
     test_paths_logger_and_models(&mut ctx, &workspace);
+    test_bilibili_live_core(&mut ctx, &workspace);
 
     let _ = fs::remove_dir_all(&workspace);
 
@@ -1160,6 +1162,7 @@ fn test_validation(ctx: &mut TestContext, workspace: &Path) {
             id: "ABC".to_string(),
             file: "Genshin/packs/TEST/audio/x.mp3".to_string(),
             order: None,
+            video_time_sec: None,
             signatures: vec![text_normalizer::make_signature("错误 ID 测试内容")],
         }],
     );
@@ -1188,6 +1191,7 @@ fn test_validation(ctx: &mut TestContext, workspace: &Path) {
             id: text_normalizer::digest("zero"),
             file: "zero.mp3".to_string(),
             order: None,
+            video_time_sec: None,
             signatures: vec![VoiceSignature {
                 digest: text_normalizer::digest_normalized(""),
                 length: 0,
@@ -1294,6 +1298,117 @@ fn test_paths_logger_and_models(ctx: &mut TestContext, workspace: &Path) {
     );
 }
 
+fn test_bilibili_live_core(ctx: &mut TestContext, workspace: &Path) {
+    section("11. B 站链接解析、时间轴格式、字幕解析与滑窗增量合并");
+
+    ctx.equal(
+        bilibili_live::parse_bili_input("BV1UDyCzAEY8", 1),
+        Ok((
+            "https://www.bilibili.com/video/BV1UDyCzAEY8/".to_string(),
+            1,
+            0.0,
+        )),
+        "纯 BV 号解析为标准视频链接",
+    );
+    ctx.equal(
+        bilibili_live::parse_bili_input(
+            "https://www.bilibili.com/video/BV1UDyCzAEY8/?p=2&t=1485",
+            1,
+        ),
+        Ok((
+            "https://www.bilibili.com/video/BV1UDyCzAEY8/?p=2".to_string(),
+            2,
+            1485.0,
+        )),
+        "带 ?p=2&t=1485 的链接正确提取分 P 与起点秒数",
+    );
+    ctx.equal(
+        bilibili_live::parse_time_input("24:45"),
+        Some(1485.0),
+        "MM:SS 格式解析为秒数",
+    );
+    ctx.equal(
+        bilibili_live::parse_time_input("01:02:03"),
+        Some(3723.0),
+        "HH:MM:SS 格式解析为秒数",
+    );
+    ctx.equal(
+        bilibili_live::parse_time_input("24m45s"),
+        Some(1485.0),
+        "24m45s 格式解析为秒数",
+    );
+    ctx.equal(
+        bilibili_live::format_time_hms(1485.0),
+        "00:24:45".to_string(),
+        "秒数格式化为 HH:MM:SS",
+    );
+
+    let sample_vtt = "\
+WEBVTT
+
+00:00:10.500 --> 00:00:14.200
+派蒙：我们快去看看吧！
+
+00:00:15.000 --> 00:00:19.500
+前面好像有亮晶晶的东西。
+";
+    let cues = bilibili_live::parse_vtt_or_srt(sample_vtt);
+    ctx.equal(cues.len(), 2, "WebVTT 解析出 2 条字幕事件");
+
+    let mut ranges = Vec::new();
+    bilibili_live::merge_range(&mut ranges, 0.0, 60.0);
+    bilibili_live::merge_range(&mut ranges, 60.0, 120.0);
+    ctx.equal(ranges.len(), 1, "相邻已解析区间自动合并");
+    ctx.equal(
+        bilibili_live::buffered_until_from(&ranges, 10.0),
+        120.0,
+        "连续缓冲前沿计算正确",
+    );
+    ctx.equal(
+        bilibili_live::pick_next_unparsed_window(&ranges, 10.0, 500.0, 180.0, 60.0),
+        Some((120.0, 180.0)),
+        "滑窗自动挑选下一段未解析窗口 [120, 180]",
+    );
+    ctx.equal(
+        bilibili_live::pick_next_unparsed_window(&ranges, 10.0, 500.0, 100.0, 60.0),
+        None,
+        "已达到超前缓冲上限时暂停新窗口",
+    );
+
+    let live_root = workspace.join("live-merge-pack");
+    let _ = fs::create_dir_all(live_root.join("audio"));
+    let p1 = live_root.join("audio/0001.mp3");
+    let p2 = live_root.join("audio/0002.mp3");
+    let _ = fs::write(&p1, b"ID3");
+    let _ = fs::write(&p2, b"ID3");
+
+    let base = VoicePack::new(live_root.clone(), Vec::new());
+    let merged = base.with_merged_entries(vec![
+        crate::core::pack_model::LoadedVoiceEntry {
+            id: text_normalizer::digest("live-1"),
+            file: "audio/0001.mp3".to_string(),
+            path: p1,
+            order: Some(1),
+            video_time_sec: Some(10.5),
+            signatures: vec![text_normalizer::make_signature("我们快去看看吧！")],
+        },
+        crate::core::pack_model::LoadedVoiceEntry {
+            id: text_normalizer::digest("live-2"),
+            file: "audio/0002.mp3".to_string(),
+            path: p2,
+            order: Some(2),
+            video_time_sec: Some(15.0),
+            signatures: vec![text_normalizer::make_signature("前面好像有亮晶晶的东西。")],
+        },
+    ]);
+    ctx.equal(merged.entries.len(), 2, "增量合并生成含 2 个条目的实时语音包");
+    let res = subtitle_extractor::resolve_subtitle(&["我们快去看看吧".to_string()], &merged);
+    ctx.expect(
+        matches!(res, SubtitleResolution::Matched(_)),
+        "实时合并后的语音包可立即精确匹配字幕",
+    );
+}
+
 fn make_fixture(
     name: &str,
     workspace: &Path,
@@ -1314,6 +1429,7 @@ fn make_fixture(
             id,
             file: relative,
             order: None,
+            video_time_sec: None,
             signatures: vec![text_normalizer::make_signature(text)],
         });
     }
@@ -1341,6 +1457,7 @@ fn make_ordered_fixture(
             id,
             file: relative,
             order: None,
+            video_time_sec: None,
             signatures: vec![text_normalizer::make_signature(text)],
         });
     }
@@ -1366,6 +1483,7 @@ fn make_entry(seed: &str, file: &str, texts: &[&str]) -> VoiceEntry {
         id: text_normalizer::digest(seed),
         file: file.to_string(),
         order: None,
+        video_time_sec: None,
         signatures: texts
             .iter()
             .map(|t| text_normalizer::make_signature(t))

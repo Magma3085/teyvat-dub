@@ -12,6 +12,10 @@ pub struct AppPaths {
     pub models_dir: PathBuf,
     /// `<launch_dir>/logs`
     pub logs_dir: PathBuf,
+    /// `<launch_dir>/tools` (optional external `yt-dlp` / `ffmpeg` / `demucs` binaries)
+    pub tools_dir: PathBuf,
+    /// `<launch_dir>/cache` (live Bilibili parsed voice cache)
+    pub cache_dir: PathBuf,
     /// True when the launch directory itself was read-only (e.g. mounted DMG) and
     /// we fell back to a writable directory.
     pub used_fallback: bool,
@@ -93,6 +97,8 @@ fn resolve_app_paths() -> AppPaths {
 
     let models_dir = base.join("models");
     let logs_dir = base.join("logs");
+    let tools_dir = base.join("tools");
+    let cache_dir = base.join("cache");
     let _ = fs::create_dir_all(&models_dir);
     let _ = fs::create_dir_all(&logs_dir);
 
@@ -100,6 +106,8 @@ fn resolve_app_paths() -> AppPaths {
         launch_dir: base,
         models_dir,
         logs_dir,
+        tools_dir,
+        cache_dir,
         used_fallback,
     }
 }

@@ -30,7 +30,18 @@
   - **PP-OCRv5 Mobile**（推荐，约 20.5 MB）：18,383 大字表，对复杂亮背景、发光描边与原神专有名词识别率最高。
   - **PP-OCRv6 Tiny**（超轻极速，约 6.1 MB）：6,904 字表，体积最小、CPU 推理极快，适合轻薄本。
   - **PP-OCRv4 Mobile**（经典均衡，约 15.0 MB）：6,623 常用字表，识别稳健、资源适中。
+- `tools/`（可选）：若未在系统 PATH 安装 `yt-dlp` / `ffmpeg` / `demucs`，可直接将可执行文件放入此目录供「B 站视频实时解析」调用。
+- `cache/`：存放「B 站视频实时解析」边玩边切分沉淀的音频与 `player-index.json`（下次打开同一视频直接秒载复用，也可直接当作本地提取包加载）。
 - `logs/`：按日期写入运行日志 `teyvat-dub-YYYY-MM-DD.log`（自动保留最近 14 天），界面内可直接「查看运行日志」或「打开日志目录」。
+
+## B 站视频实时解析（与本地语音包双模式并存）
+
+在「1. 配音来源」顶部可在 **「本地语音包（已分离音频）」** 与 **「B 站视频实时解析」** 之间自由切换：
+
+1. 准备外部工具：`yt-dlp` 与 `ffmpeg`（macOS 可执行 `brew install yt-dlp ffmpeg`，Windows 可执行 `winget install yt-dlp.yt-dlp Gyan.FFmpeg`，或放入启动目录 `tools/` 文件夹）。
+2. 粘贴 B 站视频链接或 BV 号（自动识别 `?t=1485` 起点与 `?p=` 分 P），按需展开「可选增强」配置 B 站登录态（免登录 / 浏览器 Cookie / `cookies.txt` / `SESSDATA`）与可选 Demucs 人声分离（默认关闭走极速直出）。
+3. 点击「解析视频」后，选择章节或输入起始时间，点击「开始实时缓冲」——后台按 60 秒滑窗始终超前玩家 3 分钟实时解析（有 CC/AI 字幕自动走字幕快轨，无字幕自动走硬字幕抽帧 OCR + 自适应能量切点）。
+4. 游玩期间可通过运行状态栏的 `⏪ -30秒` / `⏩ +30秒` / `跳转定位` 随时微调同步进度。
 
 ## 本地构建
 
@@ -101,7 +112,9 @@ src/core/           100% 跨平台核心：规范化、包校验、匹配器、�
 src/platform/       双端原生适配：macos.rs / windows.rs
 src/audio.rs        跨平台本地 MP3 播放与打断（rodio）
 src/app.rs          纯 Rust egui 原生 GPU 界面、模型下载管理与后台轮询
-src/app_paths.rs    启动目录解析（models/ 与 logs/）与系统目录打开
+src/app_paths.rs    启动目录解析（models/、tools/、cache/、logs/）与系统目录打开
+src/external_tools.rs 外部工具（yt-dlp / ffmpeg / demucs）自动检测
+src/bilibili_live.rs B 站视频探测、CC/AI 字幕快轨与硬字幕滑窗实时解析引擎
 src/logger.rs       启动目录按日滚动文件日志与内存最近日志缓存
 src/ocr_engine.rs   可选 PaddleOCR 模型清单、SHA-256 流式下载与纯 Rust 推理引擎
 src/cli.rs          CLI 子命令与内置回归测试套件

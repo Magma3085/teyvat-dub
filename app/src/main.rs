@@ -6,8 +6,10 @@
 mod app;
 mod app_paths;
 mod audio;
+mod bilibili_live;
 mod cli;
 mod core;
+mod external_tools;
 mod logger;
 mod ocr_engine;
 mod platform;

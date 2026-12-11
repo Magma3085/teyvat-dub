@@ -154,6 +154,7 @@ pub fn load_voice_pack(root: &Path) -> Result<VoicePack, PackValidationError> {
             file: entry.file,
             path: resolved_file,
             order,
+            video_time_sec: entry.video_time_sec,
             signatures: entry.signatures,
         });
     }

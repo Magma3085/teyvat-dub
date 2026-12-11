@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -8,12 +8,17 @@ use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, Rounding, Stroke, Text
 
 use crate::app_paths;
 use crate::audio::VoiceAudioPlayer;
+use crate::bilibili_live::{
+    self, BiliAuthMode, BiliVideoInfo, BrowserCookieSource, LiveBiliController, LiveParserConfig,
+    LiveStatusSnapshot,
+};
 use crate::core::crop_geometry::{self, NormalizedRect, RectF, SubtitlePreset};
 use crate::core::image_preprocess;
 use crate::core::pack_loader;
 use crate::core::pack_model::VoicePack;
 use crate::core::subtitle_extractor::{self, SubtitleMatchKind, SubtitleResolution};
 use crate::core::voice_gate::{VoiceGate, VoiceGateAction};
+use crate::external_tools::ExternalTools;
 use crate::logger::{self, LogLevel};
 use crate::ocr_engine::{self, DownloadProgress, OcrModelId, ALL_MODELS};
 use crate::platform::{self, CapturedImage, ShareableWindow};
@@ -45,11 +50,43 @@ impl StatusKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VoiceSourceMode {
+    LocalPack,
+    BilibiliLive,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthChoice {
+    Guest,
+    Browser,
+    CookiesFile,
+    SessData,
+}
+
 struct SharedState {
+    source_mode: VoiceSourceMode,
+
     pack: Option<Arc<VoicePack>>,
     pack_path: String,
     package_status: String,
     is_loading_pack: bool,
+
+    // Bilibili live parsing state
+    tools: ExternalTools,
+    bili_url_input: String,
+    bili_page_input: String,
+    bili_start_time_input: String,
+    bili_jump_time_input: String,
+    bili_auth_choice: AuthChoice,
+    bili_browser_source: BrowserCookieSource,
+    bili_cookies_file: String,
+    bili_sessdata: String,
+    bili_enable_vocal_sep: bool,
+    bili_is_probing: bool,
+    bili_probe_notice: Option<(String, StatusKind)>,
+    bili_video: Option<BiliVideoInfo>,
+    live_matched_video_sec: Option<f64>,
 
     windows: Vec<ShareableWindow>,
     show_window_picker: bool,
@@ -82,15 +119,40 @@ struct SharedState {
 impl Default for SharedState {
     fn default() -> Self {
         let initial_model = ocr_engine::load_saved_selection(ocr_engine::default_models_dir());
+        let tools = ExternalTools::detect();
         logger::info(
             "ocr",
             format!("启动默认 OCR 引擎：{}", initial_model.spec().name),
         );
+        logger::info(
+            "tools",
+            format!(
+                "外部工具检测：yt-dlp={:?} | ffmpeg={:?} | demucs={:?}",
+                tools.yt_dlp, tools.ffmpeg, tools.demucs
+            ),
+        );
         Self {
+            source_mode: VoiceSourceMode::LocalPack,
+
             pack: None,
             pack_path: String::new(),
             package_status: "尚未选择提取包".to_string(),
             is_loading_pack: false,
+
+            tools,
+            bili_url_input: String::new(),
+            bili_page_input: "1".to_string(),
+            bili_start_time_input: "00:00:00".to_string(),
+            bili_jump_time_input: String::new(),
+            bili_auth_choice: AuthChoice::Guest,
+            bili_browser_source: BrowserCookieSource::Chrome,
+            bili_cookies_file: String::new(),
+            bili_sessdata: String::new(),
+            bili_enable_vocal_sep: false,
+            bili_is_probing: false,
+            bili_probe_notice: None,
+            bili_video: None,
+            live_matched_video_sec: None,
 
             windows: Vec::new(),
             show_window_picker: false,
@@ -105,7 +167,8 @@ impl Default for SharedState {
             selection: None,
 
             is_running: false,
-            status_text: "请选择提取包，再选择游戏或浏览器窗口。".to_string(),
+            status_text: "请选择提取包（或切换到 B 站视频实时解析），再选择游戏或浏览器窗口。"
+                .to_string(),
             status_kind: StatusKind::Idle,
             last_ocr_text: String::new(),
             last_matched_file: String::new(),
@@ -199,6 +262,8 @@ struct WorkshopApp {
     auto_advance_enabled: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     download_cancel: Arc<AtomicBool>,
+    bili_probe_generation: Arc<AtomicU64>,
+    live_controller: Option<Arc<LiveBiliController>>,
 
     preview_texture: Option<TextureHandle>,
     drag_start: Option<Pos2>,
@@ -218,9 +283,279 @@ impl WorkshopApp {
             auto_advance_enabled: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             download_cancel: Arc::new(AtomicBool::new(false)),
+            bili_probe_generation: Arc::new(AtomicU64::new(0)),
+            live_controller: None,
             preview_texture: None,
             drag_start: None,
             drag_current: None,
+        }
+    }
+
+    fn set_source_mode(&mut self, mode: VoiceSourceMode) {
+        let changed = {
+            let s = self.shared.lock().unwrap();
+            s.source_mode != mode
+        };
+        if !changed {
+            return;
+        }
+        self.stop_with_reason(Some("已停止：配音来源模式已切换"), StatusKind::Idle);
+        let mut s = self.shared.lock().unwrap();
+        s.source_mode = mode;
+        logger::info("app", format!("切换配音来源模式：{mode:?}"));
+    }
+
+    fn refresh_external_tools(&mut self) {
+        let tools = ExternalTools::detect();
+        logger::info(
+            "tools",
+            format!(
+                "重新检测外部工具：yt-dlp={:?} | ffmpeg={:?} | demucs={:?}",
+                tools.yt_dlp, tools.ffmpeg, tools.demucs
+            ),
+        );
+        let mut s = self.shared.lock().unwrap();
+        if tools.demucs.is_none() {
+            s.bili_enable_vocal_sep = false;
+        }
+        s.tools = tools;
+    }
+
+    fn pick_cookies_file(&mut self) {
+        let Some(file) = rfd::FileDialog::new()
+            .set_title("选择 Netscape 格式的 B 站 cookies.txt 文件")
+            .add_filter("Cookie 文件", &["txt"])
+            .pick_file()
+        else {
+            return;
+        };
+        let mut s = self.shared.lock().unwrap();
+        s.bili_cookies_file = file.display().to_string();
+        s.bili_auth_choice = AuthChoice::CookiesFile;
+    }
+
+    fn build_auth_mode(s: &SharedState) -> BiliAuthMode {
+        match s.bili_auth_choice {
+            AuthChoice::Guest => BiliAuthMode::Guest,
+            AuthChoice::Browser => BiliAuthMode::BrowserCookies(s.bili_browser_source),
+            AuthChoice::CookiesFile => BiliAuthMode::CookiesFile(PathBuf::from(&s.bili_cookies_file)),
+            AuthChoice::SessData => BiliAuthMode::SessData(s.bili_sessdata.clone()),
+        }
+    }
+
+    fn probe_bilibili_video(&mut self) {
+        let (raw_url, page, auth, tools) = {
+            let mut s = self.shared.lock().unwrap();
+            if s.bili_is_probing {
+                return;
+            }
+            if !s.tools.live_ready() {
+                let msg = s
+                    .tools
+                    .missing_required_summary()
+                    .unwrap_or_else(|| "请先安装 yt-dlp 和 ffmpeg。".to_string());
+                s.bili_probe_notice = Some((msg, StatusKind::Warning));
+                return;
+            }
+            let page = s.bili_page_input.trim().parse::<u32>().unwrap_or(1).max(1);
+            let auth = Self::build_auth_mode(&s);
+            let raw_url = s.bili_url_input.clone();
+            let tools = s.tools.clone();
+            s.bili_is_probing = true;
+            s.bili_probe_notice = Some(("正在通过 yt-dlp 解析 B 站视频信息…".to_string(), StatusKind::Working));
+            (raw_url, page, auth, tools)
+        };
+
+        self.stop_live_buffering();
+
+        let gen = self.bili_probe_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let probe_gen = Arc::clone(&self.bili_probe_generation);
+        let shared = Arc::clone(&self.shared);
+        let ctx = self.ctx.clone();
+
+        thread::spawn(move || {
+            let result = bilibili_live::probe_video(&raw_url, page, &auth, &tools);
+            if probe_gen.load(Ordering::SeqCst) != gen {
+                return;
+            }
+            let mut s = shared.lock().unwrap();
+            s.bili_is_probing = false;
+            match result {
+                Ok(info) => {
+                    s.bili_page_input = info.page.to_string();
+                    s.bili_start_time_input = bilibili_live::format_time_hms(info.suggested_start_sec);
+                    let cache_hint = if info.cached_entries > 0 {
+                        format!("（已发现本地缓存 {} 句，可秒载复用）", info.cached_entries)
+                    } else {
+                        String::new()
+                    };
+                    let mode_hint = if info.has_cn_subtitle {
+                        "检测到中文 CC/AI 字幕，将走字幕快轨"
+                    } else {
+                        "无 CC 字幕，将走硬字幕滑窗 OCR 实时解析"
+                    };
+                    s.bili_probe_notice = Some((
+                        format!("视频解析成功：{mode_hint}{cache_hint}"),
+                        StatusKind::Playing,
+                    ));
+                    s.bili_video = Some(info);
+                }
+                Err(err) => {
+                    s.bili_video = None;
+                    s.bili_probe_notice = Some((err, StatusKind::Error));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_live_buffering(&mut self) {
+        self.stop_live_buffering();
+
+        let cfg = {
+            let mut s = self.shared.lock().unwrap();
+            let Some(video) = s.bili_video.clone() else {
+                s.bili_probe_notice = Some(("请先解析 B 站视频链接。".to_string(), StatusKind::Warning));
+                return;
+            };
+            let start_sec = bilibili_live::parse_time_input(&s.bili_start_time_input)
+                .unwrap_or(0.0)
+                .min(video.duration_sec.max(0.0));
+            s.bili_start_time_input = bilibili_live::format_time_hms(start_sec);
+            s.live_matched_video_sec = Some(start_sec);
+            let auth = Self::build_auth_mode(&s);
+            LiveParserConfig {
+                video,
+                auth,
+                start_sec,
+                ocr_model: s.selected_ocr_model,
+                enable_vocal_separation: s.bili_enable_vocal_sep && s.tools.demucs.is_some(),
+                tools: s.tools.clone(),
+            }
+        };
+
+        let ctx = self.ctx.clone();
+        let on_update: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            ctx.request_repaint();
+        });
+
+        match bilibili_live::start_live_parser(cfg, on_update) {
+            Ok(controller) => {
+                self.live_controller = Some(Arc::new(controller));
+                let mut s = self.shared.lock().unwrap();
+                s.bili_probe_notice = Some((
+                    "实时滑窗缓冲已启动，约 10~20 秒出首段即可点击“开始播放”边缓冲边玩。".to_string(),
+                    StatusKind::Working,
+                ));
+            }
+            Err(err) => {
+                logger::error("bili", &err);
+                let mut s = self.shared.lock().unwrap();
+                s.bili_probe_notice = Some((err, StatusKind::Error));
+            }
+        }
+    }
+
+    fn stop_live_buffering(&mut self) {
+        if let Some(ctrl) = self.live_controller.take() {
+            let was_running_bili = {
+                let s = self.shared.lock().unwrap();
+                s.is_running && s.source_mode == VoiceSourceMode::BilibiliLive
+            };
+            if was_running_bili {
+                self.stop_with_reason(Some("已停止：B 站实时缓冲已关闭"), StatusKind::Idle);
+            }
+            ctrl.stop();
+        }
+    }
+
+    fn nudge_live_time(&mut self, delta_sec: f64) {
+        let max_dur = self
+            .shared
+            .lock()
+            .unwrap()
+            .bili_video
+            .as_ref()
+            .map(|v| v.duration_sec)
+            .unwrap_or(0.0);
+        if let Some(ctrl) = &self.live_controller {
+            let next = ctrl.nudge_sec(delta_sec, max_dur);
+            self.reset_cursor();
+            let mut s = self.shared.lock().unwrap();
+            s.live_matched_video_sec = Some(next);
+            s.bili_start_time_input = bilibili_live::format_time_hms(next);
+            s.status_text = format!(
+                "已微调目标视频进度至 {}，后台优先缓冲该位置附近片段。",
+                bilibili_live::format_time_hms(next)
+            );
+            s.status_kind = StatusKind::Working;
+            logger::info(
+                "bili",
+                format!(
+                    "用户微调实时进度 ({delta_sec:+.0}s) -> {}",
+                    bilibili_live::format_time_hms(next)
+                ),
+            );
+        }
+    }
+
+    fn jump_live_time(&mut self) {
+        let (target_opt, max_dur) = {
+            let s = self.shared.lock().unwrap();
+            let parsed = bilibili_live::parse_time_input(&s.bili_jump_time_input);
+            let dur = s.bili_video.as_ref().map(|v| v.duration_sec).unwrap_or(0.0);
+            (parsed, dur)
+        };
+        let Some(raw_sec) = target_opt else {
+            let mut s = self.shared.lock().unwrap();
+            s.status_text = "跳转时间格式无效，请输入如 24:45、00:24:45 或 1485。".to_string();
+            s.status_kind = StatusKind::Warning;
+            return;
+        };
+        let clamped = if max_dur > 0.0 {
+            raw_sec.clamp(0.0, max_dur)
+        } else {
+            raw_sec.max(0.0)
+        };
+        if let Some(ctrl) = &self.live_controller {
+            ctrl.set_target_sec(clamped);
+            self.reset_cursor();
+            let mut s = self.shared.lock().unwrap();
+            s.live_matched_video_sec = Some(clamped);
+            s.bili_start_time_input = bilibili_live::format_time_hms(clamped);
+            s.status_text = format!(
+                "已跳转目标视频进度至 {}，后台优先缓冲中…",
+                bilibili_live::format_time_hms(clamped)
+            );
+            s.status_kind = StatusKind::Working;
+            logger::info(
+                "bili",
+                format!("用户手动跳转实时进度 -> {}", bilibili_live::format_time_hms(clamped)),
+            );
+        }
+    }
+
+    fn open_tools_folder(&mut self) {
+        let dir = &app_paths::get().tools_dir;
+        if let Err(err) = app_paths::open_directory(dir) {
+            logger::error("paths", &err);
+            let mut s = self.shared.lock().unwrap();
+            s.bili_probe_notice = Some((err, StatusKind::Error));
+        }
+    }
+
+    fn open_bili_cache_folder(&mut self) {
+        let dir = {
+            let s = self.shared.lock().unwrap();
+            s.bili_video
+                .as_ref()
+                .map(|v| v.cache_dir.clone())
+                .unwrap_or_else(|| app_paths::get().cache_dir.clone())
+        };
+        if let Err(err) = app_paths::open_directory(&dir) {
+            logger::error("paths", &err);
+            let mut s = self.shared.lock().unwrap();
+            s.bili_probe_notice = Some((err, StatusKind::Error));
         }
     }
 
@@ -659,15 +994,33 @@ impl WorkshopApp {
     }
 
     fn start(&mut self) {
-        let (pack, window_id, selection, ocr_model) = {
+        let live_ctrl = self.live_controller.clone();
+        let (pack_slot, live_ctrl_opt, window_id, selection, ocr_model) = {
             let mut s = self.shared.lock().unwrap();
             if s.is_running {
                 return;
             }
-            let (Some(pack), Some(win_id)) =
-                (s.pack.clone(), s.selected_window.as_ref().map(|w| w.id))
-            else {
-                s.status_text = "请先选择提取包、游戏窗口和字幕区域。".to_string();
+            let (pack_slot, active_live_ctrl) = match s.source_mode {
+                VoiceSourceMode::LocalPack => {
+                    let Some(pack) = s.pack.clone() else {
+                        s.status_text = "请先选择提取包、游戏窗口和字幕区域。".to_string();
+                        s.status_kind = StatusKind::Warning;
+                        return;
+                    };
+                    (Arc::new(RwLock::new(pack)), None)
+                }
+                VoiceSourceMode::BilibiliLive => {
+                    let Some(ctrl) = live_ctrl else {
+                        s.status_text =
+                            "请先解析 B 站视频并点击“开始实时缓冲”，再开始播放。".to_string();
+                        s.status_kind = StatusKind::Warning;
+                        return;
+                    };
+                    (Arc::clone(&ctrl.pack_slot), Some(ctrl))
+                }
+            };
+            let Some(win_id) = s.selected_window.as_ref().map(|w| w.id) else {
+                s.status_text = "请先选择游戏或浏览器窗口。".to_string();
                 s.status_kind = StatusKind::Warning;
                 return;
             };
@@ -704,13 +1057,18 @@ impl WorkshopApp {
                 "正在运行：每 150 ms 识别字幕，精确命中秒播，局部进度优先容错。".to_string()
             };
             s.status_kind = StatusKind::Working;
-            (pack, win_id, sel, model)
+            (pack_slot, active_live_ctrl, win_id, sel, model)
         };
 
         logger::info(
             "player",
             format!(
-                "开始监听播放：window_id={window_id}, ocr={}, selection=({:.3},{:.3},{:.3},{:.3})",
+                "开始监听播放：mode={}, window_id={window_id}, ocr={}, selection=({:.3},{:.3},{:.3},{:.3})",
+                if live_ctrl_opt.is_some() {
+                    "bilibili-live"
+                } else {
+                    "local-pack"
+                },
                 ocr_model.as_str(),
                 selection.x,
                 selection.y,
@@ -734,7 +1092,8 @@ impl WorkshopApp {
         thread::spawn(move || {
             run_capture_loop(
                 token,
-                pack,
+                pack_slot,
+                live_ctrl_opt,
                 window_id,
                 selection,
                 ocr_model,
@@ -811,6 +1170,7 @@ impl WorkshopApp {
 
 impl Drop for WorkshopApp {
     fn drop(&mut self) {
+        self.stop_live_buffering();
         self.stop_with_reason(None, StatusKind::Idle);
     }
 }
@@ -818,7 +1178,8 @@ impl Drop for WorkshopApp {
 #[allow(clippy::too_many_arguments)]
 fn run_capture_loop(
     token: u64,
-    pack: Arc<VoicePack>,
+    pack_slot: Arc<RwLock<Arc<VoicePack>>>,
+    live_controller: Option<Arc<LiveBiliController>>,
     window_id: u64,
     selection: NormalizedRect,
     ocr_model: OcrModelId,
@@ -917,12 +1278,21 @@ fn run_capture_loop(
     };
 
     let mut last_frame_hash: Option<(u32, u32, u64)> = None;
+    let mut last_pack_len: usize = pack_slot.read().unwrap().entries.len();
     let mut last_resolution: Option<(String, bool, SubtitleResolution)> = None;
     let mut last_logged_ocr = String::new();
     let mut preview_unchanged_retries: u8 = 0;
 
     while is_active() {
         let tick_start = Instant::now();
+        let pack = pack_slot.read().unwrap().clone();
+        if pack.entries.len() != last_pack_len {
+            // New live-parsed lines arrived: invalidate cached frame match so the
+            // currently visible subtitle immediately gets re-evaluated against them.
+            last_pack_len = pack.entries.len();
+            last_frame_hash = None;
+            last_resolution = None;
+        }
 
         let current_reset = cursor_reset.load(Ordering::SeqCst);
         if current_reset != seen_reset_gen {
@@ -1244,6 +1614,11 @@ fn run_capture_loop(
                             cursor = Some(ord);
                             last_cursor_activity = Some(Instant::now());
                         }
+                        if let Some(vsec) = entry.video_time_sec {
+                            if let Some(ref ctrl) = live_controller {
+                                ctrl.set_target_sec(vsec);
+                            }
+                        }
                         let kind = match (matched.kind, matched.used_local_window) {
                             (SubtitleMatchKind::Exact, true) => "精确匹配（进度消歧）",
                             (SubtitleMatchKind::Exact, false) => "精确匹配",
@@ -1253,8 +1628,8 @@ fn run_capture_loop(
                         logger::info(
                             "audio",
                             format!(
-                                "播放语音：{} ({kind}, order={:?})",
-                                entry.file, entry.order
+                                "播放语音：{} ({kind}, order={:?}, video_sec={:?})",
+                                entry.file, entry.order, entry.video_time_sec
                             ),
                         );
                         let msg = format!("{kind}，正在播放：{}", entry.file);
@@ -1266,6 +1641,10 @@ fn run_capture_loop(
                             StatusKind::Playing,
                             Some(Some(&entry.file)),
                         );
+                        if let Some(vsec) = entry.video_time_sec {
+                            s.live_matched_video_sec = Some(vsec);
+                            changed = true;
+                        }
                         if s.cursor_order != cursor {
                             s.cursor_order = cursor;
                             changed = true;
@@ -1537,14 +1916,30 @@ impl eframe::App for WorkshopApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.sync_pending_texture(ctx);
 
+        let live_status = self
+            .live_controller
+            .as_ref()
+            .and_then(|c| c.status.lock().ok().map(|st| st.clone()));
+        let live_session_active = self.live_controller.is_some();
+
         // Snapshot UI state so we never hold the mutex during button callbacks.
         let snapshot = {
             let s = self.shared.lock().unwrap();
             UiSnapshot {
+                source_mode: s.source_mode,
                 has_pack: s.pack.is_some(),
                 pack_path: s.pack_path.clone(),
                 package_status: s.package_status.clone(),
                 is_loading_pack: s.is_loading_pack,
+                tools: s.tools.clone(),
+                bili_auth_choice: s.bili_auth_choice,
+                bili_enable_vocal_sep: s.bili_enable_vocal_sep,
+                bili_is_probing: s.bili_is_probing,
+                bili_probe_notice: s.bili_probe_notice.clone(),
+                bili_video: s.bili_video.clone(),
+                live_matched_video_sec: s.live_matched_video_sec,
+                live_session_active,
+                live_status: live_status.clone(),
                 windows: s.windows.clone(),
                 show_window_picker: s.show_window_picker,
                 is_fetching_windows: s.is_fetching_windows,
@@ -1570,7 +1965,17 @@ impl eframe::App for WorkshopApp {
             }
         };
 
+        let mut want_source_mode: Option<VoiceSourceMode> = None;
         let mut want_choose_pack = false;
+        let mut want_refresh_tools = false;
+        let mut want_open_tools_dir = false;
+        let mut want_open_bili_cache = false;
+        let mut want_pick_cookies_file = false;
+        let mut want_probe_bili = false;
+        let mut want_start_live = false;
+        let mut want_stop_live = false;
+        let mut want_nudge_live: Option<f64> = None;
+        let mut want_jump_live = false;
         let mut want_open_model_manager = false;
         let mut want_close_model_manager = false;
         let mut want_open_models_dir = false;
@@ -1639,32 +2044,378 @@ impl eframe::App for WorkshopApp {
                 });
                 ui.weak("原神支线/世界任务本地配音播放器 · 纯原生跨平台（零 WebView）");
 
-                // 1. Package card
+                // 1. Voice source card (Local Pack OR Bilibili Live Parsing)
                 section_card(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.strong("1. 提取包");
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    !snapshot.is_loading_pack,
-                                    egui::Button::new("选择提取包…"),
-                                )
-                                .clicked()
-                            {
-                                want_choose_pack = true;
-                            }
-                            if snapshot.is_loading_pack {
-                                ui.spinner();
-                            }
-                        });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong("1. 配音来源");
+                        if ui
+                            .selectable_label(
+                                snapshot.source_mode == VoiceSourceMode::LocalPack,
+                                "本地语音包（已分离音频）",
+                            )
+                            .clicked()
+                        {
+                            want_source_mode = Some(VoiceSourceMode::LocalPack);
+                        }
+                        if ui
+                            .selectable_label(
+                                snapshot.source_mode == VoiceSourceMode::BilibiliLive,
+                                "B 站视频实时解析",
+                            )
+                            .clicked()
+                        {
+                            want_source_mode = Some(VoiceSourceMode::BilibiliLive);
+                        }
                     });
-                    ui.label(&snapshot.package_status);
-                    if !snapshot.pack_path.is_empty() {
-                        ui.small(
-                            egui::RichText::new(&snapshot.pack_path)
-                                .monospace()
-                                .weak(),
-                        );
+                    ui.separator();
+
+                    match snapshot.source_mode {
+                        VoiceSourceMode::LocalPack => {
+                            ui.horizontal(|ui| {
+                                ui.label(&snapshot.package_status);
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !snapshot.is_loading_pack,
+                                                egui::Button::new("选择提取包…"),
+                                            )
+                                            .clicked()
+                                        {
+                                            want_choose_pack = true;
+                                        }
+                                        if snapshot.is_loading_pack {
+                                            ui.spinner();
+                                        }
+                                    },
+                                );
+                            });
+                            if !snapshot.pack_path.is_empty() {
+                                ui.small(
+                                    egui::RichText::new(&snapshot.pack_path)
+                                        .monospace()
+                                        .weak(),
+                                );
+                            }
+                        }
+                        VoiceSourceMode::BilibiliLive => {
+                            // External tools status bar
+                            ui.horizontal_wrapped(|ui| {
+                                let ok_color = Color32::from_rgb(46, 174, 96);
+                                let miss_color = Color32::from_rgb(230, 148, 36);
+                                ui.colored_label(
+                                    if snapshot.tools.yt_dlp.is_some() {
+                                        ok_color
+                                    } else {
+                                        miss_color
+                                    },
+                                    if snapshot.tools.yt_dlp.is_some() {
+                                        "yt-dlp ✓"
+                                    } else {
+                                        "yt-dlp ✗"
+                                    },
+                                );
+                                ui.colored_label(
+                                    if snapshot.tools.ffmpeg.is_some() {
+                                        ok_color
+                                    } else {
+                                        miss_color
+                                    },
+                                    if snapshot.tools.ffmpeg.is_some() {
+                                        "ffmpeg ✓"
+                                    } else {
+                                        "ffmpeg ✗"
+                                    },
+                                );
+                                ui.colored_label(
+                                    if snapshot.tools.demucs.is_some() {
+                                        ok_color
+                                    } else {
+                                        Color32::from_rgb(130, 138, 148)
+                                    },
+                                    if snapshot.tools.demucs.is_some() {
+                                        if snapshot.tools.demucs_is_mlx {
+                                            "demucs-mlx ✓"
+                                        } else {
+                                            "demucs ✓"
+                                        }
+                                    } else {
+                                        "demucs（可选未装）"
+                                    },
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.small_button("打开 tools 目录").clicked() {
+                                            want_open_tools_dir = true;
+                                        }
+                                        if ui.small_button("重新检测").clicked() {
+                                            want_refresh_tools = true;
+                                        }
+                                    },
+                                );
+                            });
+
+                            if let Some(missing) = snapshot.tools.missing_required_summary() {
+                                ui.small(
+                                    egui::RichText::new(missing)
+                                        .color(Color32::from_rgb(230, 148, 36)),
+                                );
+                                ui.small(
+                                    egui::RichText::new(if cfg!(target_os = "windows") {
+                                        "安装示例：winget install yt-dlp.yt-dlp Gyan.FFmpeg（或将 yt-dlp.exe 与 ffmpeg.exe 放入启动目录 tools 文件夹）"
+                                    } else {
+                                        "安装示例：brew install yt-dlp ffmpeg（或将可执行文件放入启动目录 tools 文件夹）"
+                                    })
+                                    .weak(),
+                                );
+                            }
+
+                            // URL & page row
+                            ui.horizontal(|ui| {
+                                {
+                                    let mut s = self.shared.lock().unwrap();
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut s.bili_url_input)
+                                            .desired_width((ui.available_width() - 175.0).max(200.0))
+                                            .hint_text("粘贴 B 站视频链接或 BV 号（支持带 ?t=1485 起点参数）"),
+                                    );
+                                    ui.label("分P:");
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut s.bili_page_input)
+                                            .desired_width(32.0),
+                                    );
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !snapshot.bili_is_probing && snapshot.tools.live_ready(),
+                                        egui::Button::new(if snapshot.bili_is_probing {
+                                            "解析中…"
+                                        } else {
+                                            "解析视频"
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    want_probe_bili = true;
+                                }
+                                if snapshot.bili_is_probing {
+                                    ui.spinner();
+                                }
+                            });
+
+                            // Collapsible optional login & vocal separation settings
+                            egui::CollapsingHeader::new("可选增强：B 站登录态与人声分离（默认免登录 · 音频直出）")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("登录态：");
+                                        let mut s = self.shared.lock().unwrap();
+                                        ui.radio_value(&mut s.bili_auth_choice, AuthChoice::Guest, "免登录");
+                                        ui.radio_value(
+                                            &mut s.bili_auth_choice,
+                                            AuthChoice::Browser,
+                                            "浏览器 Cookie",
+                                        );
+                                        ui.radio_value(
+                                            &mut s.bili_auth_choice,
+                                            AuthChoice::CookiesFile,
+                                            "cookies.txt",
+                                        );
+                                        ui.radio_value(
+                                            &mut s.bili_auth_choice,
+                                            AuthChoice::SessData,
+                                            "SESSDATA",
+                                        );
+                                    });
+
+                                    match snapshot.bili_auth_choice {
+                                        AuthChoice::Guest => {
+                                            ui.small(
+                                                egui::RichText::new(
+                                                    "免登录即可解析公开视频；登录后可解锁更高清字幕流与 B 站 AI 字幕快轨。",
+                                                )
+                                                .weak(),
+                                            );
+                                        }
+                                        AuthChoice::Browser => {
+                                            ui.horizontal(|ui| {
+                                                ui.label("读取浏览器：");
+                                                let mut s = self.shared.lock().unwrap();
+                                                for b in [
+                                                    BrowserCookieSource::Chrome,
+                                                    BrowserCookieSource::Edge,
+                                                    BrowserCookieSource::Firefox,
+                                                    BrowserCookieSource::Safari,
+                                                ] {
+                                                    ui.selectable_value(
+                                                        &mut s.bili_browser_source,
+                                                        b,
+                                                        b.label(),
+                                                    );
+                                                }
+                                            });
+                                        }
+                                        AuthChoice::CookiesFile => {
+                                            ui.horizontal(|ui| {
+                                                {
+                                                    let mut s = self.shared.lock().unwrap();
+                                                    ui.add(
+                                                        egui::TextEdit::singleline(
+                                                            &mut s.bili_cookies_file,
+                                                        )
+                                                        .desired_width(340.0)
+                                                        .hint_text("Netscape 格式 cookies.txt 路径"),
+                                                    );
+                                                }
+                                                if ui.button("选择文件…").clicked() {
+                                                    want_pick_cookies_file = true;
+                                                }
+                                            });
+                                        }
+                                        AuthChoice::SessData => {
+                                            ui.horizontal(|ui| {
+                                                ui.label("SESSDATA：");
+                                                let mut s = self.shared.lock().unwrap();
+                                                ui.add(
+                                                    egui::TextEdit::singleline(&mut s.bili_sessdata)
+                                                        .password(true)
+                                                        .desired_width(340.0)
+                                                        .hint_text("粘贴 B 站 Cookie 中的 SESSDATA 值（仅本机使用）"),
+                                                );
+                                            });
+                                        }
+                                    }
+
+                                    ui.add_space(4.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        let has_demucs = snapshot.tools.demucs.is_some();
+                                        let mut sep = snapshot.bili_enable_vocal_sep;
+                                        if ui
+                                            .add_enabled(
+                                                has_demucs,
+                                                egui::Checkbox::new(
+                                                    &mut sep,
+                                                    "启用人声分离（去 BGM，较耗算力）",
+                                                ),
+                                            )
+                                            .changed()
+                                        {
+                                            self.shared.lock().unwrap().bili_enable_vocal_sep = sep;
+                                        }
+                                        ui.small(
+                                            egui::RichText::new(if has_demucs {
+                                                "默认关闭走极速直出（建议调低游戏音乐）；开启后对每个 60 秒窗口自动跑 Demucs 分离人声。"
+                                            } else {
+                                                "未检测到 demucs / demucs-mlx，当前使用极速直出模式（建议游玩时调低游戏内音乐）。"
+                                            })
+                                            .weak(),
+                                        );
+                                    });
+                                });
+
+                            if let Some((msg, kind)) = &snapshot.bili_probe_notice {
+                                ui.small(egui::RichText::new(msg).color(kind.color()));
+                            }
+
+                            // Probed video info + chapter / start time + buffering controls
+                            if let Some(video) = &snapshot.bili_video {
+                                ui.separator();
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong(&video.title);
+                                    ui.small(
+                                        egui::RichText::new(format!(
+                                            "{} P{} · 时长 {}",
+                                            video.bvid,
+                                            video.page,
+                                            bilibili_live::format_time_hms(video.duration_sec)
+                                        ))
+                                        .monospace()
+                                        .weak(),
+                                    );
+                                    if let Some(h) = video.video_height {
+                                        ui.small(
+                                            egui::RichText::new(format!("视频流 {h}P"))
+                                                .monospace()
+                                                .weak(),
+                                        );
+                                    }
+                                });
+
+                                if !video.chapters.is_empty() {
+                                    ui.horizontal(|ui| {
+                                        ui.label("章节定位：");
+                                        egui::ComboBox::from_id_salt("bili_chapter_combo")
+                                            .selected_text("选择视频章节快速填入起点…")
+                                            .width(360.0)
+                                            .show_ui(ui, |ui| {
+                                                for ch in &video.chapters {
+                                                    let label = format!(
+                                                        "{}  {}",
+                                                        bilibili_live::format_time_hms(
+                                                            ch.start_time
+                                                        ),
+                                                        ch.title
+                                                    );
+                                                    if ui.selectable_label(false, label).clicked() {
+                                                        self.shared
+                                                            .lock()
+                                                            .unwrap()
+                                                            .bili_start_time_input =
+                                                            bilibili_live::format_time_hms(
+                                                                ch.start_time,
+                                                            );
+                                                    }
+                                                }
+                                            });
+                                    });
+                                }
+
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label("起始时间：");
+                                    {
+                                        let mut s = self.shared.lock().unwrap();
+                                        ui.add(
+                                            egui::TextEdit::singleline(&mut s.bili_start_time_input)
+                                                .desired_width(82.0)
+                                                .hint_text("00:24:45"),
+                                        );
+                                    }
+                                    if snapshot.live_session_active {
+                                        if ui.button("停止实时缓冲").clicked() {
+                                            want_stop_live = true;
+                                        }
+                                    } else if ui.button("开始实时缓冲").clicked() {
+                                        want_start_live = true;
+                                    }
+                                    if ui.small_button("打开缓存包目录").clicked() {
+                                        want_open_bili_cache = true;
+                                    }
+                                });
+
+                                if let Some(st) = &snapshot.live_status {
+                                    ui.horizontal_wrapped(|ui| {
+                                        if st.is_buffering {
+                                            ui.spinner();
+                                        }
+                                        ui.small(
+                                            egui::RichText::new(format!(
+                                                "[{}] {}",
+                                                st.track_label, st.status_message
+                                            ))
+                                            .color(if st.last_error.is_some() {
+                                                StatusKind::Error.color()
+                                            } else if st.total_entries > 0 {
+                                                StatusKind::Playing.color()
+                                            } else {
+                                                StatusKind::Working.color()
+                                            }),
+                                        );
+                                    });
+                                }
+                            }
+                        }
                     }
                 });
 
@@ -2047,6 +2798,47 @@ impl eframe::App for WorkshopApp {
                             }
                         });
                     }
+                    if snapshot.source_mode == VoiceSourceMode::BilibiliLive
+                        && snapshot.live_session_active
+                    {
+                        if let Some(st) = &snapshot.live_status {
+                            ui.separator();
+                            let cur_sec = snapshot
+                                .live_matched_video_sec
+                                .unwrap_or(st.current_target_sec);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.small(
+                                    egui::RichText::new(format!(
+                                        "实时进度：{}  ｜  连续缓冲至：{}  ｜  已解析 {} 句",
+                                        bilibili_live::format_time_hms(cur_sec),
+                                        bilibili_live::format_time_hms(st.buffered_until_sec),
+                                        st.total_entries
+                                    ))
+                                    .monospace(),
+                                );
+                            });
+                            ui.horizontal_wrapped(|ui| {
+                                ui.small("运行中微调：");
+                                if ui.small_button("⏪ -30秒").clicked() {
+                                    want_nudge_live = Some(-30.0);
+                                }
+                                if ui.small_button("⏩ +30秒").clicked() {
+                                    want_nudge_live = Some(30.0);
+                                }
+                                {
+                                    let mut s = self.shared.lock().unwrap();
+                                    ui.add(
+                                        egui::TextEdit::singleline(&mut s.bili_jump_time_input)
+                                            .desired_width(74.0)
+                                            .hint_text("MM:SS"),
+                                    );
+                                }
+                                if ui.small_button("跳转定位").clicked() {
+                                    want_jump_live = true;
+                                }
+                            });
+                        }
+                    }
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         let mut enabled = snapshot.auto_advance_space;
@@ -2425,6 +3217,36 @@ impl eframe::App for WorkshopApp {
         if close_picker {
             self.shared.lock().unwrap().show_window_picker = false;
         }
+        if let Some(mode) = want_source_mode {
+            self.set_source_mode(mode);
+        }
+        if want_refresh_tools {
+            self.refresh_external_tools();
+        }
+        if want_open_tools_dir {
+            self.open_tools_folder();
+        }
+        if want_open_bili_cache {
+            self.open_bili_cache_folder();
+        }
+        if want_pick_cookies_file {
+            self.pick_cookies_file();
+        }
+        if want_probe_bili {
+            self.probe_bilibili_video();
+        }
+        if want_start_live {
+            self.start_live_buffering();
+        }
+        if want_stop_live {
+            self.stop_live_buffering();
+        }
+        if let Some(delta) = want_nudge_live {
+            self.nudge_live_time(delta);
+        }
+        if want_jump_live {
+            self.jump_live_time();
+        }
         if want_open_model_manager {
             self.shared.lock().unwrap().show_model_manager = true;
         }
@@ -2515,10 +3337,20 @@ fn clamp_pos(pos: Pos2, rect: Rect) -> Pos2 {
 }
 
 struct UiSnapshot {
+    source_mode: VoiceSourceMode,
     has_pack: bool,
     pack_path: String,
     package_status: String,
     is_loading_pack: bool,
+    tools: ExternalTools,
+    bili_auth_choice: AuthChoice,
+    bili_enable_vocal_sep: bool,
+    bili_is_probing: bool,
+    bili_probe_notice: Option<(String, StatusKind)>,
+    bili_video: Option<BiliVideoInfo>,
+    live_matched_video_sec: Option<f64>,
+    live_session_active: bool,
+    live_status: Option<LiveStatusSnapshot>,
     windows: Vec<ShareableWindow>,
     show_window_picker: bool,
     is_fetching_windows: bool,
@@ -2544,10 +3376,17 @@ struct UiSnapshot {
 }
 
 impl UiSnapshot {
+    fn has_voice_source(&self) -> bool {
+        match self.source_mode {
+            VoiceSourceMode::LocalPack => self.has_pack,
+            VoiceSourceMode::BilibiliLive => self.live_session_active,
+        }
+    }
+
     fn can_start(&self) -> bool {
         !self.is_running
             && !self.is_loading_pack
-            && self.has_pack
+            && self.has_voice_source()
             && self.selected_window.is_some()
             && self.has_preview
             && self.selection.map(|r| r.is_usable(0.01)).unwrap_or(false)
@@ -2565,8 +3404,11 @@ impl UiSnapshot {
             "运行中"
         } else if self.is_loading_pack {
             "读取提取包中"
-        } else if !self.has_pack {
-            "先选择提取包"
+        } else if !self.has_voice_source() {
+            match self.source_mode {
+                VoiceSourceMode::LocalPack => "先选择提取包",
+                VoiceSourceMode::BilibiliLive => "先解析并开启 B 站实时缓冲",
+            }
         } else if self.selected_window.is_none() {
             "再选择游戏窗口"
         } else if !self.has_preview {
