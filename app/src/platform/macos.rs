@@ -79,6 +79,7 @@ extern "C" {
     fn gvw_macos_acquire_single_instance_lock() -> i32;
     fn gvw_macos_release_single_instance_lock(fd: i32);
     fn gvw_macos_activate_existing_instance();
+    fn gvw_macos_poll_hotkey_mask() -> u32;
 }
 
 unsafe fn take_c_string(ptr: *mut c_char) -> String {
@@ -313,4 +314,8 @@ impl Drop for SingleInstanceLock {
     fn drop(&mut self) {
         unsafe { gvw_macos_release_single_instance_lock(self.fd) };
     }
+}
+
+pub fn poll_hotkey_mask() -> u32 {
+    unsafe { gvw_macos_poll_hotkey_mask() }
 }

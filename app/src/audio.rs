@@ -1,6 +1,6 @@
 use std::fs::File;
 use std::io::BufReader;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
 
@@ -9,6 +9,8 @@ pub struct VoiceAudioPlayer {
     handle: Option<OutputStreamHandle>,
     sink: Option<Sink>,
     current_file: Option<String>,
+    last_played: Option<(PathBuf, String)>,
+    volume: f32,
 }
 
 impl VoiceAudioPlayer {
@@ -18,6 +20,16 @@ impl VoiceAudioPlayer {
             handle: None,
             sink: None,
             current_file: None,
+            last_played: None,
+            volume: 1.0,
+        }
+    }
+
+    pub fn set_volume(&mut self, volume: f32) {
+        let clamped = volume.clamp(0.0, 2.0);
+        self.volume = clamped;
+        if let Some(sink) = self.sink.as_ref() {
+            sink.set_volume(clamped);
         }
     }
 
@@ -42,13 +54,22 @@ impl VoiceAudioPlayer {
         let handle = self.ensure_output()?;
         let sink = Sink::try_new(handle)
             .map_err(|e| format!("无法创建音频播放通道（{relative_path}）：{e}"))?;
-        sink.set_volume(1.0);
+        sink.set_volume(self.volume);
         sink.append(source);
         sink.play();
 
         self.sink = Some(sink);
         self.current_file = Some(relative_path.to_string());
+        self.last_played = Some((path.to_path_buf(), relative_path.to_string()));
         Ok(())
+    }
+
+    pub fn replay_last(&mut self) -> Result<Option<String>, String> {
+        let Some((path, rel)) = self.last_played.clone() else {
+            return Ok(None);
+        };
+        self.play(&path, &rel)?;
+        Ok(Some(rel))
     }
 
     pub fn stop(&mut self) {

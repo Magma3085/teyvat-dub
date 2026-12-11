@@ -45,8 +45,9 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_SPACE,
+    GetAsyncKeyState, MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+    KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, MAPVK_VK_TO_VSC, VK_CONTROL, VK_LEFT, VK_MENU, VK_RIGHT,
+    VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetAncestor, GetForegroundWindow, GetWindowLongW, GetWindowRect,
@@ -1024,5 +1025,28 @@ fn focus_existing_window_or_notify() {
         unsafe {
             let _ = MessageBoxW(None, &msg, &caption, MB_OK | MB_ICONINFORMATION);
         }
+    }
+}
+
+pub fn poll_hotkey_mask() -> u32 {
+    unsafe {
+        let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+        if !down(VK_CONTROL.0 as i32) || !down(VK_MENU.0 as i32) {
+            return 0;
+        }
+        let mut mask = 0u32;
+        if down(0x50) {
+            mask |= 1; // P
+        }
+        if down(0x52) {
+            mask |= 2; // R
+        }
+        if down(VK_LEFT.0 as i32) {
+            mask |= 4;
+        }
+        if down(VK_RIGHT.0 as i32) {
+            mask |= 8;
+        }
+        mask
     }
 }

@@ -25,14 +25,25 @@
 
 应用在**启动目录**（macOS 为 `提瓦特伴音.app` 所在目录，Windows 为 `提瓦特伴音.exe` 所在目录）下自动创建两个文件夹：
 
-- `models/`：存放通过界面「选择 / 下载模型…」按需下载的 PaddleOCR ONNX 模型与 `ocr-config.json` 配置。
+- `config.json`：自动记忆上次使用的配音模式、最近 6 条本地语音包/B 站续播进度、音量、快捷键、自动空格与字幕裁剪配置。
+- `models/`：存放通过界面「选择 / 下载模型…」按需下载的 PaddleOCR ONNX 模型、可选 **Silero VAD v5**（约 2.1 MB，提升直出模式人声切点精度）与 `ocr-config.json` 配置。
   - **系统原生 OCR**（内置，0 MB）：Apple Vision / Windows.Media.Ocr，免下载开箱即用。
   - **PP-OCRv5 Mobile**（推荐，约 20.5 MB）：18,383 大字表，对复杂亮背景、发光描边与原神专有名词识别率最高。
   - **PP-OCRv6 Tiny**（超轻极速，约 6.1 MB）：6,904 字表，体积最小、CPU 推理极快，适合轻薄本。
   - **PP-OCRv4 Mobile**（经典均衡，约 15.0 MB）：6,623 常用字表，识别稳健、资源适中。
-- `tools/`（可选）：若未在系统 PATH 安装 `yt-dlp` / `ffmpeg` / `demucs`，可直接将可执行文件放入此目录供「B 站视频实时解析」调用。
-- `cache/`：存放「B 站视频实时解析」边玩边切分沉淀的音频与 `player-index.json`（下次打开同一视频直接秒载复用，也可直接当作本地提取包加载）。
+- `tools/`（可选）：若未在系统 PATH 安装 `yt-dlp` / `ffmpeg` / `demucs`，可在界面直接点「一键下载 yt-dlp / ffmpeg」自动落盘到此目录，或手动放入可执行文件。
+- `cache/`：存放「B 站视频实时解析」边玩边切分沉淀的音频与 `player-index.json`（下次打开同一视频直接从历史续播秒载复用；界面内可查看磁盘占用、一键清理或导出为独立本地语音包）。
 - `logs/`：按日期写入运行日志 `teyvat-dub-YYYY-MM-DD.log`（自动保留最近 14 天），界面内可直接「查看运行日志」或「打开日志目录」。
+
+## 实用便捷能力
+
+- **音量调节与重播**：支持 `0% ~ 200%` 实时音量调节与「重播上一句」；实时解析切分内置动态响度均衡。
+- **精简置顶小窗**：点击顶部「置顶小窗」收起为始终置顶的紧凑状态栏，方便单屏游玩。
+- **全局快捷键**（可开关，游玩全屏/云游戏无需切出窗口）：
+  - `Ctrl + Option/Alt + P`：开始 / 停止播放
+  - `Ctrl + Option/Alt + R`：重播上一句语音
+  - `Ctrl + Option/Alt + ← / →`：B 站实时进度微调 `-30 秒 / +30 秒`
+- **最近识别诊断**：运行状态卡片内置「最近识别诊断（近 8 次）」折叠面板，实时显示 OCR 引擎、耗时、命中状态与识别文本。
 
 ## B 站视频实时解析（与本地语音包双模式并存）
 
@@ -112,9 +123,11 @@ src/core/           100% 跨平台核心：规范化、包校验、匹配器、�
 src/platform/       双端原生适配：macos.rs / windows.rs
 src/audio.rs        跨平台本地 MP3 播放与打断（rodio）
 src/app.rs          纯 Rust egui 原生 GPU 界面、模型下载管理与后台轮询
+src/app_config.rs   启动目录 config.json 持久化配置与最近历史/断点续播记忆
 src/app_paths.rs    启动目录解析（models/、tools/、cache/、logs/）与系统目录打开
-src/external_tools.rs 外部工具（yt-dlp / ffmpeg / demucs）自动检测
-src/bilibili_live.rs B 站视频探测、CC/AI 字幕快轨与硬字幕滑窗实时解析引擎
+src/external_tools.rs 外部工具（yt-dlp / ffmpeg / demucs）检测与一键下载
+src/bilibili_live.rs B 站视频探测、并发滑窗实时解析、字幕区预览与缓存导出
+src/vad_engine.rs   纯 Rust Silero VAD v5 ONNX 语音活动检测引擎
 src/logger.rs       启动目录按日滚动文件日志与内存最近日志缓存
 src/ocr_engine.rs   可选 PaddleOCR 模型清单、SHA-256 流式下载与纯 Rust 推理引擎
 src/cli.rs          CLI 子命令与内置回归测试套件

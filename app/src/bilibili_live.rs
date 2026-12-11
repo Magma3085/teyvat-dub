@@ -19,7 +19,8 @@ use crate::core::text_normalizer;
 use crate::external_tools::{configure_background_command, ExternalTools};
 use crate::logger;
 use crate::ocr_engine::{self, OcrModelId};
-use crate::platform;
+use crate::platform::{self, CapturedImage};
+use crate::vad_engine;
 
 pub const WINDOW_SECS: f64 = 60.0;
 const WINDOW_OVERLAP_SECS: f64 = 2.0;
@@ -688,7 +689,193 @@ pub struct LiveParserConfig {
     pub start_sec: f64,
     pub ocr_model: OcrModelId,
     pub enable_vocal_separation: bool,
+    pub use_silero_vad: bool,
+    pub crop_top: f32,
+    pub crop_height: f32,
     pub tools: ExternalTools,
+}
+
+#[derive(Debug, Clone)]
+pub struct CacheSessionSummary {
+    pub folder_name: String,
+    pub path: PathBuf,
+    pub title: String,
+    pub entries_count: usize,
+    pub size_bytes: u64,
+}
+
+pub fn list_cached_sessions(cache_root: &Path) -> Vec<CacheSessionSummary> {
+    let Ok(read_dir) = fs::read_dir(cache_root) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || name.starts_with('_') {
+            continue;
+        }
+        let meta = load_cache_meta(&path);
+        let title = meta
+            .as_ref()
+            .map(|m| m.title.clone())
+            .filter(|t| !t.is_empty())
+            .unwrap_or_else(|| name.to_string());
+        let entries_count = pack_loader::load_voice_pack(&path)
+            .map(|p| p.entries.len())
+            .unwrap_or(0);
+        let size_bytes = dir_size_bytes(&path);
+        out.push(CacheSessionSummary {
+            folder_name: name.to_string(),
+            path,
+            title,
+            entries_count,
+            size_bytes,
+        });
+    }
+    out.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    out
+}
+
+pub fn delete_cached_session(dir: &Path) -> Result<(), String> {
+    if dir.exists() {
+        fs::remove_dir_all(dir)
+            .map_err(|e| format!("删除缓存目录失败（{}）：{e}", dir.display()))?;
+    }
+    logger::info("bili", format!("已清理缓存目录：{}", dir.display()));
+    Ok(())
+}
+
+pub fn clear_all_caches(cache_root: &Path) -> Result<usize, String> {
+    let sessions = list_cached_sessions(cache_root);
+    let mut removed = 0usize;
+    for s in sessions {
+        delete_cached_session(&s.path)?;
+        removed += 1;
+    }
+    Ok(removed)
+}
+
+/// Exports a cached Bilibili live folder (`player-index.json` + `audio/*.mp3`)
+/// as a standalone portable local voice pack into `dest_dir`.
+pub fn export_cache_as_pack(cache_dir: &Path, dest_dir: &Path) -> Result<usize, String> {
+    let pack = pack_loader::load_voice_pack(cache_dir)
+        .map_err(|e| format!("当前缓存尚无可导出的有效语音条目：{e}"))?;
+    if pack.entries.is_empty() {
+        return Err("当前缓存暂无已解析的语音条目，请先缓冲一段后再导出。".to_string());
+    }
+    fs::create_dir_all(dest_dir.join("audio"))
+        .map_err(|e| format!("无法创建导出目录（{}）：{e}", dest_dir.display()))?;
+
+    let mut copied = 0usize;
+    for entry in &pack.entries {
+        let dst_audio = dest_dir.join(&entry.file);
+        if let Some(parent) = dst_audio.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        fs::copy(&entry.path, &dst_audio)
+            .map_err(|e| format!("复制音频失败（{}）：{e}", entry.file))?;
+        copied += 1;
+    }
+
+    let index_data = serde_json::to_vec_pretty(&pack.to_player_index())
+        .map_err(|e| format!("序列化 player-index.json 失败：{e}"))?;
+    fs::write(dest_dir.join("player-index.json"), index_data)
+        .map_err(|e| format!("写入 player-index.json 失败：{e}"))?;
+
+    logger::info(
+        "bili",
+        format!(
+            "已导出独立本地语音包：{}（{} 条目）",
+            dest_dir.display(),
+            copied
+        ),
+    );
+    Ok(copied)
+}
+
+fn dir_size_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                total = total.saturating_add(dir_size_bytes(&p));
+            }
+        }
+    }
+    total
+}
+
+/// Captures a single full-frame preview image from the Bilibili video stream at `at_sec`
+/// so the user can visually verify/adjust the subtitle crop band for letterboxed videos.
+pub fn capture_video_sample_frame(
+    video: &BiliVideoInfo,
+    at_sec: f64,
+    tools: &ExternalTools,
+) -> Result<CapturedImage, String> {
+    let ffmpeg = tools
+        .ffmpeg
+        .as_ref()
+        .ok_or_else(|| "未检测到 ffmpeg，无法截取视频预览帧。".to_string())?;
+    let video_url = video
+        .video_url
+        .as_ref()
+        .ok_or_else(|| "当前视频未获取到视频流地址。".to_string())?;
+
+    let tmp_jpg = std::env::temp_dir().join(format!(
+        "teyvat-bili-sample-{}-{}.jpg",
+        std::process::id(),
+        at_sec.floor() as u64
+    ));
+    let _ = fs::remove_file(&tmp_jpg);
+
+    let headers_arg = format!(
+        "Referer: {}\r\nUser-Agent: {}\r\n",
+        video.referer, video.user_agent
+    );
+    run_ffmpeg(
+        ffmpeg,
+        &[
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-headers",
+            &headers_arg,
+            "-ss",
+            &format!("{:.3}", at_sec.max(0.0)),
+            "-i",
+            video_url,
+            "-an",
+            "-frames:v",
+            "1",
+            "-q:v",
+            "3",
+            tmp_jpg.to_str().unwrap_or("sample.jpg"),
+        ],
+    )?;
+
+    let dyn_img = image::open(&tmp_jpg)
+        .map_err(|e| format!("读取视频示例帧失败：{e}"))?;
+    let _ = fs::remove_file(&tmp_jpg);
+    let rgba = dyn_img.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    Ok(CapturedImage {
+        rgba: rgba.into_raw(),
+        width,
+        height,
+    })
 }
 
 /// Spawns the background sliding-window parser thread and returns its control handle.
@@ -1066,37 +1253,118 @@ fn process_window(
         "Referer: {}\r\nUser-Agent: {}\r\n",
         cfg.video.referer, cfg.video.user_agent
     );
-
-    // Step 1: Fetch 60s audio chunk as 44.1kHz mono 16-bit WAV (fast HTTP Range seek!)
     let raw_wav = tmp_dir.join("window.wav");
-    run_ffmpeg(
-        ffmpeg,
-        &[
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-headers",
-            &headers_arg,
-            "-ss",
-            &format!("{seg_start:.3}"),
-            "-t",
-            &format!("{seg_dur:.3}"),
-            "-i",
-            &cfg.video.audio_url,
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "44100",
-            "-c:a",
-            "pcm_s16le",
-            raw_wav.to_str().unwrap_or("window.wav"),
-        ],
-    )
-    .map_err(|e| {
+    let frames_dir = tmp_dir.join("frames");
+
+    // Step 1 & 2A: Fetch audio chunk and (when hard-subtitle mode) cropped video frames IN PARALLEL!
+    let ss_arg = format!("{seg_start:.3}");
+    let t_arg = format!("{seg_dur:.3}");
+    let crop_y = cfg.crop_top.clamp(0.0, 0.90);
+    let crop_h = cfg.crop_height.clamp(0.08, 1.0 - crop_y);
+    let vf_arg = format!("fps={FRAME_FPS},crop=iw:ih*{crop_h:.4}:0:ih*{crop_y:.4}");
+
+    let need_frames = cc_cues.is_none();
+    if need_frames {
+        fs::create_dir_all(&frames_dir).map_err(|e| {
+            cleanup();
+            format!("创建帧目录失败：{e}")
+        })?;
+    }
+
+    let video_url_opt = cfg.video.video_url.as_deref();
+    if need_frames && video_url_opt.is_none() {
+        cleanup();
+        return Err("未获取到视频流地址，无法执行硬字幕识别".to_string());
+    }
+
+    let headers_ref = headers_arg.as_str();
+    let ss_ref = ss_arg.as_str();
+    let t_ref = t_arg.as_str();
+    let vf_ref = vf_arg.as_str();
+    let audio_url_ref = cfg.video.audio_url.as_str();
+    let raw_wav_ref = raw_wav.as_path();
+    let frames_dir_ref = frames_dir.as_path();
+
+    let (audio_res, frames_res) = std::thread::scope(|s| {
+        let audio_handle = s.spawn(move || {
+            run_ffmpeg(
+                ffmpeg,
+                &[
+                    "-hide_banner",
+                    "-loglevel",
+                    "error",
+                    "-y",
+                    "-headers",
+                    headers_ref,
+                    "-ss",
+                    ss_ref,
+                    "-t",
+                    t_ref,
+                    "-i",
+                    audio_url_ref,
+                    "-vn",
+                    "-ac",
+                    "1",
+                    "-ar",
+                    "44100",
+                    "-c:a",
+                    "pcm_s16le",
+                    raw_wav_ref.to_str().unwrap_or("window.wav"),
+                ],
+            )
+        });
+
+        let frames_handle = if need_frames {
+            let vurl = video_url_opt.unwrap();
+            let frame_pattern = frames_dir_ref.join("f_%04d.jpg");
+            Some(s.spawn(move || {
+                run_ffmpeg(
+                    ffmpeg,
+                    &[
+                        "-hide_banner",
+                        "-loglevel",
+                        "error",
+                        "-y",
+                        "-headers",
+                        headers_ref,
+                        "-ss",
+                        ss_ref,
+                        "-t",
+                        t_ref,
+                        "-i",
+                        vurl,
+                        "-an",
+                        "-vf",
+                        vf_ref,
+                        "-q:v",
+                        "3",
+                        frame_pattern.to_str().unwrap_or("f_%04d.jpg"),
+                    ],
+                )
+            }))
+        } else {
+            None
+        };
+
+        let a = audio_handle
+            .join()
+            .unwrap_or_else(|_| Err("音频拉取线程异常".to_string()));
+        let f = match frames_handle {
+            Some(h) => h
+                .join()
+                .unwrap_or_else(|_| Err("视频抽帧线程异常".to_string())),
+            None => Ok(()),
+        };
+        (a, f)
+    });
+
+    audio_res.map_err(|e| {
         cleanup();
         format!("拉取音频分片失败：{e}")
+    })?;
+    frames_res.map_err(|e| {
+        cleanup();
+        format!("抽帧拉取失败：{e}")
     })?;
 
     if stop_flag.load(Ordering::SeqCst) {
@@ -1104,7 +1372,7 @@ fn process_window(
         return Err("已停止".to_string());
     }
 
-    // Step 2: Obtain subtitle events (either from CC/AI fast-track or hard-subtitle OCR)
+    // Step 2B: Obtain subtitle events (either from CC/AI fast-track or hard-subtitle OCR)
     let events: Vec<SubtitleEvent> = if let Some(all_cues) = cc_cues {
         all_cues
             .iter()
@@ -1112,54 +1380,6 @@ fn process_window(
             .cloned()
             .collect()
     } else {
-        let video_url = cfg
-            .video
-            .video_url
-            .as_ref()
-            .ok_or_else(|| {
-                cleanup();
-                "未获取到视频流地址，无法执行硬字幕识别".to_string()
-            })?;
-        let frames_dir = tmp_dir.join("frames");
-        fs::create_dir_all(&frames_dir).map_err(|e| {
-            cleanup();
-            format!("创建帧目录失败：{e}")
-        })?;
-        let frame_pattern = frames_dir.join("f_%04d.jpg");
-        let vf = format!("fps={FRAME_FPS},crop=iw:ih*0.25:0:ih*0.75");
-        run_ffmpeg(
-            ffmpeg,
-            &[
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-y",
-                "-headers",
-                &headers_arg,
-                "-ss",
-                &format!("{seg_start:.3}"),
-                "-t",
-                &format!("{seg_dur:.3}"),
-                "-i",
-                video_url,
-                "-an",
-                "-vf",
-                &vf,
-                "-q:v",
-                "3",
-                frame_pattern.to_str().unwrap_or("f_%04d.jpg"),
-            ],
-        )
-        .map_err(|e| {
-            cleanup();
-            format!("抽帧拉取失败：{e}")
-        })?;
-
-        if stop_flag.load(Ordering::SeqCst) {
-            cleanup();
-            return Err("已停止".to_string());
-        }
-
         extract_subtitle_events_from_frames(
             &frames_dir,
             seg_start,
@@ -1195,8 +1415,25 @@ fn process_window(
         raw_wav.clone()
     };
 
-    // Step 4: Load PCM samples & refine each event's start/end via adaptive energy VAD
-    let vad_profile = compute_wav_energy_profile(&source_wav).ok();
+    // Step 4: Prefer Silero VAD (when enabled & installed) to distinguish speech from BGM,
+    // falling back cleanly to adaptive RMS energy VAD.
+    let silero_profile = if cfg.use_silero_vad && vad_engine::is_installed(ocr_engine::default_models_dir()) {
+        let vad_path = vad_engine::default_model_path();
+        match vad_engine::compute_speech_probs_for_wav(&vad_path, &source_wav) {
+            Ok((frame_sec, probs)) => Some(WavEnergyProfile {
+                frame_sec,
+                rms_frames: probs,
+                noise_floor: 0.18, // -> threshold ~0.40 speech probability
+            }),
+            Err(err) => {
+                logger::warn("vad", format!("Silero VAD 执行失败，回退能量 VAD：{err}"));
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let vad_profile = silero_profile.or_else(|| compute_wav_energy_profile(&source_wav).ok());
     let audio_dir = cfg.video.cache_dir.join("audio");
     fs::create_dir_all(&audio_dir).map_err(|e| {
         cleanup();
@@ -1270,6 +1507,8 @@ fn process_window(
                 &format!("{slice_dur:.3}"),
                 "-i",
                 source_wav.to_str().unwrap_or("window.wav"),
+                "-af",
+                "dynaudnorm=f=150:g=15:p=0.92",
                 "-c:a",
                 "libmp3lame",
                 "-b:a",
@@ -1936,6 +2175,9 @@ mod tests {
             start_sec: 1485.0,
             ocr_model: OcrModelId::SystemNative,
             enable_vocal_separation: false,
+            use_silero_vad: false,
+            crop_top: 0.75,
+            crop_height: 0.25,
             tools,
         };
         let mut meta = LiveCacheMeta {

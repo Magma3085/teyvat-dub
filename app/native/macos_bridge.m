@@ -608,3 +608,24 @@ void gvw_macos_activate_existing_instance(void) {
         }
     }
 }
+
+/// Polls global modifier+key chord state without requiring Input Monitoring or
+/// Accessibility hooks. Returns a bitmask:
+/// bit 0 (1): Ctrl + Option + P (toggle start/stop)
+/// bit 1 (2): Ctrl + Option + R (replay last line)
+/// bit 2 (4): Ctrl + Option + Left (Bilibili live -30s)
+/// bit 3 (8): Ctrl + Option + Right (Bilibili live +30s)
+uint32_t gvw_macos_poll_hotkey_mask(void) {
+    CGEventSourceStateID state = kCGEventSourceStateCombinedSessionState;
+    bool ctrl = CGEventSourceKeyState(state, 59) || CGEventSourceKeyState(state, 62);
+    bool opt = CGEventSourceKeyState(state, 58) || CGEventSourceKeyState(state, 61);
+    if (!ctrl || !opt) {
+        return 0;
+    }
+    uint32_t mask = 0;
+    if (CGEventSourceKeyState(state, 35)) mask |= 1u;  // P
+    if (CGEventSourceKeyState(state, 15)) mask |= 2u;  // R
+    if (CGEventSourceKeyState(state, 123)) mask |= 4u; // Left
+    if (CGEventSourceKeyState(state, 124)) mask |= 8u; // Right
+    return mask;
+}

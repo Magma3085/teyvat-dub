@@ -19,6 +19,7 @@ unicode-normalization = "0.1"
 unicode-general-category = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
 pure-onnx-ocr = "0.3.2"
+tract-onnx = "0.23.11"
 ureq = { version = "3", default-features = false, features = ["native-tls", "win-system-proxy"] }
 
 [target.'cfg(target_os = "macos")'.build-dependencies]
@@ -57,6 +58,6 @@ windows = { version = "0.58", features = [
 
 [profile.release]
 opt-level = "s"
-lto = true
-codegen-units = 1
+lto = "thin"
+codegen-units = 4
 strip = true

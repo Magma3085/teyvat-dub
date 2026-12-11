@@ -4098,6 +4098,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tract-onnx",
  "unicode-general-category",
  "unicode-normalization",
  "ureq",

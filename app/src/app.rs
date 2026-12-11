@@ -1,16 +1,21 @@
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, Rounding, Stroke, TextureHandle, TextureOptions, Vec2};
+use eframe::egui::{
+    self, Color32, ColorImage, Pos2, Rect, Rounding, Stroke, TextureHandle, TextureOptions, Vec2,
+    ViewportCommand, WindowLevel,
+};
 
+use crate::app_config::{self, AppConfig, RecentBiliItem, SavedAuthChoice, SavedSourceMode};
 use crate::app_paths;
 use crate::audio::VoiceAudioPlayer;
 use crate::bilibili_live::{
-    self, BiliAuthMode, BiliVideoInfo, BrowserCookieSource, LiveBiliController, LiveParserConfig,
-    LiveStatusSnapshot,
+    self, BiliAuthMode, BiliVideoInfo, BrowserCookieSource, CacheSessionSummary,
+    LiveBiliController, LiveParserConfig, LiveStatusSnapshot,
 };
 use crate::core::crop_geometry::{self, NormalizedRect, RectF, SubtitlePreset};
 use crate::core::image_preprocess;
@@ -18,10 +23,11 @@ use crate::core::pack_loader;
 use crate::core::pack_model::VoicePack;
 use crate::core::subtitle_extractor::{self, SubtitleMatchKind, SubtitleResolution};
 use crate::core::voice_gate::{VoiceGate, VoiceGateAction};
-use crate::external_tools::ExternalTools;
+use crate::external_tools::{self, DownloadableTool, ExternalTools, ToolDownloadProgress};
 use crate::logger::{self, LogLevel};
 use crate::ocr_engine::{self, DownloadProgress, OcrModelId, ALL_MODELS};
-use crate::platform::{self, CapturedImage, ShareableWindow};
+use crate::platform::{self, CapturedImage, GlobalHotkeyAction, ShareableWindow};
+use crate::vad_engine::{self, VadDownloadProgress};
 use pure_onnx_ocr::OcrEngine;
 
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(150);
@@ -50,10 +56,37 @@ impl StatusKind {
     }
 }
 
+#[derive(Debug, Clone)]
+struct OcrDiagEntry {
+    time: String,
+    engine: String,
+    ms: u128,
+    outcome: String,
+    text: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VoiceSourceMode {
     LocalPack,
     BilibiliLive,
+}
+
+impl From<SavedSourceMode> for VoiceSourceMode {
+    fn from(v: SavedSourceMode) -> Self {
+        match v {
+            SavedSourceMode::LocalPack => Self::LocalPack,
+            SavedSourceMode::BilibiliLive => Self::BilibiliLive,
+        }
+    }
+}
+
+impl From<VoiceSourceMode> for SavedSourceMode {
+    fn from(v: VoiceSourceMode) -> Self {
+        match v {
+            VoiceSourceMode::LocalPack => Self::LocalPack,
+            VoiceSourceMode::BilibiliLive => Self::BilibiliLive,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -64,7 +97,30 @@ enum AuthChoice {
     SessData,
 }
 
+impl From<SavedAuthChoice> for AuthChoice {
+    fn from(v: SavedAuthChoice) -> Self {
+        match v {
+            SavedAuthChoice::Guest => Self::Guest,
+            SavedAuthChoice::Browser => Self::Browser,
+            SavedAuthChoice::CookiesFile => Self::CookiesFile,
+            SavedAuthChoice::SessData => Self::SessData,
+        }
+    }
+}
+
+impl From<AuthChoice> for SavedAuthChoice {
+    fn from(v: AuthChoice) -> Self {
+        match v {
+            AuthChoice::Guest => Self::Guest,
+            AuthChoice::Browser => Self::Browser,
+            AuthChoice::CookiesFile => Self::CookiesFile,
+            AuthChoice::SessData => Self::SessData,
+        }
+    }
+}
+
 struct SharedState {
+    config: AppConfig,
     source_mode: VoiceSourceMode,
 
     pack: Option<Arc<VoicePack>>,
@@ -74,6 +130,7 @@ struct SharedState {
 
     // Bilibili live parsing state
     tools: ExternalTools,
+    tool_download: Option<ToolDownloadProgress>,
     bili_url_input: String,
     bili_page_input: String,
     bili_start_time_input: String,
@@ -83,10 +140,22 @@ struct SharedState {
     bili_cookies_file: String,
     bili_sessdata: String,
     bili_enable_vocal_sep: bool,
+    bili_use_silero_vad: bool,
+    bili_crop_top: f32,
+    bili_crop_height: f32,
     bili_is_probing: bool,
     bili_probe_notice: Option<(String, StatusKind)>,
     bili_video: Option<BiliVideoInfo>,
     live_matched_video_sec: Option<f64>,
+
+    // Bilibili sample frame crop preview & cache manager
+    show_bili_crop_modal: bool,
+    bili_sample_loading: bool,
+    pending_bili_sample: Option<CapturedImage>,
+    bili_sample_size: Option<(u32, u32)>,
+    show_cache_manager: bool,
+    cached_sessions: Vec<CacheSessionSummary>,
+    cache_notice: Option<(String, StatusKind)>,
 
     windows: Vec<ShareableWindow>,
     show_window_picker: bool,
@@ -107,17 +176,23 @@ struct SharedState {
     last_matched_file: String,
     cursor_order: Option<u32>,
     auto_advance_space: bool,
+    hotkeys_enabled: bool,
+    volume: f32,
+    compact_hud: bool,
     permission_needed: bool,
+    ocr_diag: VecDeque<OcrDiagEntry>,
 
     selected_ocr_model: OcrModelId,
     show_model_manager: bool,
     show_log_viewer: bool,
     active_download: Option<DownloadProgress>,
+    vad_download: Option<VadDownloadProgress>,
     model_notice: Option<(String, StatusKind)>,
 }
 
 impl Default for SharedState {
     fn default() -> Self {
+        let cfg = app_config::load();
         let initial_model = ocr_engine::load_saved_selection(ocr_engine::default_models_dir());
         let tools = ExternalTools::detect();
         logger::info(
@@ -131,28 +206,45 @@ impl Default for SharedState {
                 tools.yt_dlp, tools.ffmpeg, tools.demucs
             ),
         );
+        let enable_vocal_sep = cfg.enable_vocal_sep && tools.demucs.is_some();
         Self {
-            source_mode: VoiceSourceMode::LocalPack,
+            source_mode: cfg.source_mode.into(),
 
             pack: None,
-            pack_path: String::new(),
-            package_status: "尚未选择提取包".to_string(),
+            pack_path: cfg.last_pack_path.clone(),
+            package_status: if cfg.last_pack_path.is_empty() {
+                "尚未选择提取包".to_string()
+            } else {
+                "正在恢复上次使用的提取包…".to_string()
+            },
             is_loading_pack: false,
 
             tools,
-            bili_url_input: String::new(),
-            bili_page_input: "1".to_string(),
-            bili_start_time_input: "00:00:00".to_string(),
+            tool_download: None,
+            bili_url_input: cfg.last_bili_url.clone(),
+            bili_page_input: cfg.last_bili_page.max(1).to_string(),
+            bili_start_time_input: bilibili_live::format_time_hms(cfg.last_bili_start_sec),
             bili_jump_time_input: String::new(),
-            bili_auth_choice: AuthChoice::Guest,
-            bili_browser_source: BrowserCookieSource::Chrome,
-            bili_cookies_file: String::new(),
+            bili_auth_choice: cfg.auth_choice.into(),
+            bili_browser_source: cfg.browser_source,
+            bili_cookies_file: cfg.cookies_file.clone(),
             bili_sessdata: String::new(),
-            bili_enable_vocal_sep: false,
+            bili_enable_vocal_sep: enable_vocal_sep,
+            bili_use_silero_vad: cfg.use_silero_vad,
+            bili_crop_top: cfg.bili_crop_top,
+            bili_crop_height: cfg.bili_crop_height,
             bili_is_probing: false,
             bili_probe_notice: None,
             bili_video: None,
             live_matched_video_sec: None,
+
+            show_bili_crop_modal: false,
+            bili_sample_loading: false,
+            pending_bili_sample: None,
+            bili_sample_size: None,
+            show_cache_manager: false,
+            cached_sessions: Vec::new(),
+            cache_notice: None,
 
             windows: Vec::new(),
             show_window_picker: false,
@@ -163,8 +255,8 @@ impl Default for SharedState {
             preview_size: None,
             has_preview: false,
             is_preview_loading: false,
-            preset: SubtitlePreset::GenshinAuto,
-            selection: None,
+            preset: cfg.preset(),
+            selection: cfg.manual_selection,
 
             is_running: false,
             status_text: "请选择提取包（或切换到 B 站视频实时解析），再选择游戏或浏览器窗口。"
@@ -173,14 +265,20 @@ impl Default for SharedState {
             last_ocr_text: String::new(),
             last_matched_file: String::new(),
             cursor_order: None,
-            auto_advance_space: false,
+            auto_advance_space: cfg.auto_advance_space,
+            hotkeys_enabled: cfg.hotkeys_enabled,
+            volume: cfg.volume,
+            compact_hud: false,
             permission_needed: false,
+            ocr_diag: VecDeque::with_capacity(8),
 
             selected_ocr_model: initial_model,
             show_model_manager: false,
             show_log_viewer: false,
             active_download: None,
+            vad_download: None,
             model_notice: None,
+            config: cfg,
         }
     }
 }
@@ -260,34 +358,356 @@ struct WorkshopApp {
     cursor_reset_gen: Arc<AtomicU64>,
     preview_refresh_requested: Arc<AtomicBool>,
     auto_advance_enabled: Arc<AtomicBool>,
+    volume_bits: Arc<AtomicU32>,
+    replay_gen: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     download_cancel: Arc<AtomicBool>,
+    tool_download_cancel: Arc<AtomicBool>,
+    vad_download_cancel: Arc<AtomicBool>,
     bili_probe_generation: Arc<AtomicU64>,
     live_controller: Option<Arc<LiveBiliController>>,
 
     preview_texture: Option<TextureHandle>,
+    bili_sample_texture: Option<TextureHandle>,
     drag_start: Option<Pos2>,
     drag_current: Option<Pos2>,
+    last_hotkey_mask: u32,
 }
 
 impl WorkshopApp {
     fn new(ctx: egui::Context) -> Self {
-        Self {
+        let state = SharedState::default();
+        let initial_vol = state.volume;
+        let initial_auto = state.auto_advance_space;
+        let initial_pack_path = state.pack_path.clone();
+        let mut app = Self {
             ctx,
-            shared: Arc::new(Mutex::new(SharedState::default())),
+            shared: Arc::new(Mutex::new(state)),
             run_generation: Arc::new(AtomicU64::new(0)),
             preview_generation: Arc::new(AtomicU64::new(0)),
             pack_generation: Arc::new(AtomicU64::new(0)),
             cursor_reset_gen: Arc::new(AtomicU64::new(0)),
             preview_refresh_requested: Arc::new(AtomicBool::new(false)),
-            auto_advance_enabled: Arc::new(AtomicBool::new(false)),
+            auto_advance_enabled: Arc::new(AtomicBool::new(initial_auto)),
+            volume_bits: Arc::new(AtomicU32::new(initial_vol.to_bits())),
+            replay_gen: Arc::new(AtomicU64::new(0)),
             stop_flag: Arc::new(AtomicBool::new(false)),
             download_cancel: Arc::new(AtomicBool::new(false)),
+            tool_download_cancel: Arc::new(AtomicBool::new(false)),
+            vad_download_cancel: Arc::new(AtomicBool::new(false)),
             bili_probe_generation: Arc::new(AtomicU64::new(0)),
             live_controller: None,
             preview_texture: None,
+            bili_sample_texture: None,
             drag_start: None,
             drag_current: None,
+            last_hotkey_mask: 0,
+        };
+        if !initial_pack_path.is_empty() {
+            let p = PathBuf::from(&initial_pack_path);
+            if p.is_dir() {
+                app.load_package_path(p);
+            } else {
+                let mut s = app.shared.lock().unwrap();
+                s.package_status = "尚未选择提取包".to_string();
+                s.pack_path.clear();
+            }
+        }
+        app
+    }
+
+    fn persist_config(&self) {
+        let cfg = {
+            let mut s = self.shared.lock().unwrap();
+            s.config.source_mode = s.source_mode.into();
+            s.config.auth_choice = s.bili_auth_choice.into();
+            s.config.browser_source = s.bili_browser_source;
+            s.config.cookies_file = s.bili_cookies_file.clone();
+            s.config.enable_vocal_sep = s.bili_enable_vocal_sep;
+            s.config.use_silero_vad = s.bili_use_silero_vad;
+            s.config.bili_crop_top = s.bili_crop_top;
+            s.config.bili_crop_height = s.bili_crop_height;
+            s.config.volume = s.volume;
+            s.config.auto_advance_space = s.auto_advance_space;
+            s.config.hotkeys_enabled = s.hotkeys_enabled;
+            s.config.preset_manual = s.preset == SubtitlePreset::Manual;
+            s.config.manual_selection = if s.preset == SubtitlePreset::Manual {
+                s.selection
+            } else {
+                None
+            };
+            let resume_info = s
+                .bili_video
+                .as_ref()
+                .zip(s.live_matched_video_sec)
+                .map(|(v, sec)| (v.bvid.clone(), v.page, sec));
+            if let Some((bvid, page, sec)) = resume_info {
+                s.config.update_bili_resume_sec(&bvid, page, sec);
+            }
+            s.config.clone()
+        };
+        app_config::save(&cfg);
+    }
+
+    fn set_volume(&mut self, vol: f32) {
+        let clamped = vol.clamp(0.0, 2.0);
+        self.volume_bits.store(clamped.to_bits(), Ordering::SeqCst);
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.volume = clamped;
+        }
+        self.persist_config();
+    }
+
+    fn trigger_replay(&mut self) {
+        self.replay_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn set_compact_hud(&mut self, compact: bool, ctx: &egui::Context) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.compact_hud = compact;
+        }
+        if compact {
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(420.0, 108.0)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(560.0, 126.0)));
+        } else {
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(Vec2::new(700.0, 620.0)));
+            ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(860.0, 820.0)));
+        }
+    }
+
+    fn start_tool_download(&mut self, tool: DownloadableTool) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.tool_download.is_some() {
+                return;
+            }
+            s.tool_download = Some(ToolDownloadProgress {
+                tool,
+                downloaded_bytes: 0,
+                total_bytes: tool.estimated_bytes(),
+            });
+            s.bili_probe_notice = Some((
+                format!("正在下载 {} 到 tools 文件夹…", tool.display_name()),
+                StatusKind::Working,
+            ));
+        }
+        self.tool_download_cancel.store(false, Ordering::SeqCst);
+        let cancel = Arc::clone(&self.tool_download_cancel);
+        let shared = Arc::clone(&self.shared);
+        let ctx = self.ctx.clone();
+
+        thread::spawn(move || {
+            let shared_p = Arc::clone(&shared);
+            let ctx_p = ctx.clone();
+            let res = external_tools::download_tool(tool, &cancel, move |p| {
+                if let Ok(mut s) = shared_p.lock() {
+                    s.tool_download = Some(p);
+                }
+                ctx_p.request_repaint();
+            });
+            let mut s = shared.lock().unwrap();
+            s.tool_download = None;
+            match res {
+                Ok(_) => {
+                    s.tools = ExternalTools::detect();
+                    s.bili_probe_notice = Some((
+                        format!("{} 已下载到 tools 目录并就绪。", tool.display_name()),
+                        StatusKind::Playing,
+                    ));
+                }
+                Err(err) => {
+                    let kind = if err.contains("取消") {
+                        StatusKind::Warning
+                    } else {
+                        StatusKind::Error
+                    };
+                    s.bili_probe_notice = Some((err, kind));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn cancel_tool_download(&mut self) {
+        self.tool_download_cancel.store(true, Ordering::SeqCst);
+    }
+
+    fn start_vad_download(&mut self) {
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.vad_download.is_some() {
+                return;
+            }
+            s.vad_download = Some(VadDownloadProgress {
+                downloaded_bytes: 0,
+                total_bytes: vad_engine::SILERO_VAD_BYTES,
+            });
+            s.model_notice = Some(("正在下载 Silero VAD v5（约 2.1 MB）…".to_string(), StatusKind::Working));
+        }
+        self.vad_download_cancel.store(false, Ordering::SeqCst);
+        let cancel = Arc::clone(&self.vad_download_cancel);
+        let shared = Arc::clone(&self.shared);
+        let ctx = self.ctx.clone();
+        let models_dir = ocr_engine::default_models_dir().to_path_buf();
+
+        thread::spawn(move || {
+            let shared_p = Arc::clone(&shared);
+            let ctx_p = ctx.clone();
+            let res = vad_engine::download_model(&models_dir, &cancel, move |p| {
+                if let Ok(mut s) = shared_p.lock() {
+                    s.vad_download = Some(p);
+                }
+                ctx_p.request_repaint();
+            });
+            let mut s = shared.lock().unwrap();
+            s.vad_download = None;
+            match res {
+                Ok(()) => {
+                    s.bili_use_silero_vad = true;
+                    s.model_notice = Some((
+                        "Silero VAD v5 下载并校验完成，B 站实时切句将自动启用精准人声边界检测。"
+                            .to_string(),
+                        StatusKind::Playing,
+                    ));
+                }
+                Err(err) => {
+                    let kind = if err.contains("取消") {
+                        StatusKind::Warning
+                    } else {
+                        StatusKind::Error
+                    };
+                    s.model_notice = Some((err, kind));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn cancel_vad_download(&mut self) {
+        self.vad_download_cancel.store(true, Ordering::SeqCst);
+    }
+
+    fn delete_vad_model(&mut self) {
+        let models_dir = ocr_engine::default_models_dir();
+        match vad_engine::delete_model(models_dir) {
+            Ok(()) => {
+                let mut s = self.shared.lock().unwrap();
+                s.model_notice = Some(("已删除 Silero VAD 模型。".to_string(), StatusKind::Idle));
+            }
+            Err(err) => {
+                let mut s = self.shared.lock().unwrap();
+                s.model_notice = Some((err, StatusKind::Error));
+            }
+        }
+    }
+
+    fn capture_bili_sample_frame(&mut self) {
+        let (video, at_sec, tools) = {
+            let mut s = self.shared.lock().unwrap();
+            let Some(v) = s.bili_video.clone() else {
+                return;
+            };
+            if s.bili_sample_loading {
+                return;
+            }
+            let t = bilibili_live::parse_time_input(&s.bili_start_time_input)
+                .unwrap_or(v.suggested_start_sec);
+            s.show_bili_crop_modal = true;
+            s.bili_sample_loading = true;
+            (v, t, s.tools.clone())
+        };
+
+        let shared = Arc::clone(&self.shared);
+        let ctx = self.ctx.clone();
+        thread::spawn(move || {
+            let res = bilibili_live::capture_video_sample_frame(&video, at_sec, &tools);
+            let mut s = shared.lock().unwrap();
+            s.bili_sample_loading = false;
+            match res {
+                Ok(img) => {
+                    s.bili_sample_size = Some((img.width, img.height));
+                    s.pending_bili_sample = Some(img);
+                }
+                Err(err) => {
+                    s.bili_probe_notice = Some((format!("抓取示例帧失败：{err}"), StatusKind::Warning));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_cache_manager(&mut self) {
+        let sessions = bilibili_live::list_cached_sessions(&app_paths::get().cache_dir);
+        let mut s = self.shared.lock().unwrap();
+        s.cached_sessions = sessions;
+        s.cache_notice = None;
+        s.show_cache_manager = true;
+    }
+
+    fn delete_cached_item(&mut self, dir: PathBuf) {
+        let is_current = self
+            .shared
+            .lock()
+            .unwrap()
+            .bili_video
+            .as_ref()
+            .map(|v| v.cache_dir == dir)
+            .unwrap_or(false);
+        if is_current {
+            self.stop_live_buffering();
+        }
+        match bilibili_live::delete_cached_session(&dir) {
+            Ok(()) => {
+                let sessions = bilibili_live::list_cached_sessions(&app_paths::get().cache_dir);
+                let mut s = self.shared.lock().unwrap();
+                s.cached_sessions = sessions;
+                s.cache_notice = Some(("已清理所选缓存目录。".to_string(), StatusKind::Playing));
+            }
+            Err(err) => {
+                let mut s = self.shared.lock().unwrap();
+                s.cache_notice = Some((err, StatusKind::Error));
+            }
+        }
+    }
+
+    fn clear_all_caches(&mut self) {
+        self.stop_live_buffering();
+        match bilibili_live::clear_all_caches(&app_paths::get().cache_dir) {
+            Ok(n) => {
+                let mut s = self.shared.lock().unwrap();
+                s.cached_sessions.clear();
+                s.cache_notice = Some((format!("已清理全部 {n} 个缓存目录。"), StatusKind::Playing));
+            }
+            Err(err) => {
+                let mut s = self.shared.lock().unwrap();
+                s.cache_notice = Some((err, StatusKind::Error));
+            }
+        }
+    }
+
+    fn export_cache_folder(&mut self, cache_dir: PathBuf) {
+        let Some(dest) = rfd::FileDialog::new()
+            .set_title("选择导出独立本地语音包的目标文件夹")
+            .pick_folder()
+        else {
+            return;
+        };
+        match bilibili_live::export_cache_as_pack(&cache_dir, &dest) {
+            Ok(count) => {
+                let mut s = self.shared.lock().unwrap();
+                s.cache_notice = Some((
+                    format!("已导出 {count} 个语音条目至：{}", dest.display()),
+                    StatusKind::Playing,
+                ));
+            }
+            Err(err) => {
+                let mut s = self.shared.lock().unwrap();
+                s.cache_notice = Some((err, StatusKind::Error));
+            }
         }
     }
 
@@ -300,8 +720,11 @@ impl WorkshopApp {
             return;
         }
         self.stop_with_reason(Some("已停止：配音来源模式已切换"), StatusKind::Idle);
-        let mut s = self.shared.lock().unwrap();
-        s.source_mode = mode;
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.source_mode = mode;
+        }
+        self.persist_config();
         logger::info("app", format!("切换配音来源模式：{mode:?}"));
     }
 
@@ -398,7 +821,17 @@ impl WorkshopApp {
                         format!("视频解析成功：{mode_hint}{cache_hint}"),
                         StatusKind::Playing,
                     ));
+                    s.config.upsert_recent_bili(RecentBiliItem {
+                        bvid: info.bvid.clone(),
+                        url: info.webpage_url.clone(),
+                        page: info.page,
+                        title: info.title.clone(),
+                        last_sec: info.suggested_start_sec,
+                    });
+                    let cfg_clone = s.config.clone();
                     s.bili_video = Some(info);
+                    drop(s);
+                    app_config::save(&cfg_clone);
                 }
                 Err(err) => {
                     s.bili_video = None;
@@ -430,6 +863,9 @@ impl WorkshopApp {
                 start_sec,
                 ocr_model: s.selected_ocr_model,
                 enable_vocal_separation: s.bili_enable_vocal_sep && s.tools.demucs.is_some(),
+                use_silero_vad: s.bili_use_silero_vad,
+                crop_top: s.bili_crop_top,
+                crop_height: s.bili_crop_height,
                 tools: s.tools.clone(),
             }
         };
@@ -722,7 +1158,10 @@ impl WorkshopApp {
         else {
             return;
         };
+        self.load_package_path(folder);
+    }
 
+    fn load_package_path(&mut self, folder: PathBuf) {
         self.stop_with_reason(Some("已停止：正在更换提取包"), StatusKind::Idle);
 
         let gen = self.pack_generation.fetch_add(1, Ordering::SeqCst) + 1;
@@ -750,17 +1189,17 @@ impl WorkshopApp {
                 Ok(loaded) => {
                     let count = loaded.entries.len();
                     let sigs = loaded.signature_count();
+                    let path_str = folder.display().to_string();
                     logger::info(
                         "pack",
                         format!(
-                            "提取包加载成功：{}（{} 条目 / {} 签名）",
-                            folder.display(),
-                            count,
-                            sigs
+                            "提取包加载成功：{path_str}（{count} 条目 / {sigs} 签名）"
                         ),
                     );
                     s.pack = Some(Arc::new(loaded));
                     s.package_status = format!("已加载 {count} 个条目 / {sigs} 个签名");
+                    s.config.push_recent_pack(&path_str);
+                    let cfg_clone = s.config.clone();
                     if s.selected_window.is_none() {
                         s.status_text = "提取包校验通过。请选择游戏或浏览器窗口。".to_string();
                     } else if !s.selection.map(|r| r.is_usable(0.01)).unwrap_or(false) {
@@ -769,6 +1208,8 @@ impl WorkshopApp {
                         s.status_text = "提取包校验通过。点击“开始播放”即可使用。".to_string();
                     }
                     s.status_kind = StatusKind::Idle;
+                    drop(s);
+                    app_config::save(&cfg_clone);
                 }
                 Err(err) => {
                     logger::error(
@@ -1086,6 +1527,8 @@ impl WorkshopApp {
         let cursor_reset = Arc::clone(&self.cursor_reset_gen);
         let preview_req = Arc::clone(&self.preview_refresh_requested);
         let auto_advance = Arc::clone(&self.auto_advance_enabled);
+        let volume_bits = Arc::clone(&self.volume_bits);
+        let replay_gen = Arc::clone(&self.replay_gen);
         let stop_flag = Arc::clone(&self.stop_flag);
         let ctx = self.ctx.clone();
 
@@ -1102,6 +1545,8 @@ impl WorkshopApp {
                 cursor_reset,
                 preview_req,
                 auto_advance,
+                volume_bits,
+                replay_gen,
                 stop_flag,
                 ctx,
             );
@@ -1110,8 +1555,11 @@ impl WorkshopApp {
 
     fn set_auto_advance(&mut self, enabled: bool) {
         self.auto_advance_enabled.store(enabled, Ordering::SeqCst);
-        let mut s = self.shared.lock().unwrap();
-        s.auto_advance_space = enabled;
+        {
+            let mut s = self.shared.lock().unwrap();
+            s.auto_advance_space = enabled;
+        }
+        self.persist_config();
     }
 
     fn reset_cursor(&mut self) {
@@ -1147,12 +1595,12 @@ impl WorkshopApp {
     }
 
     fn sync_pending_texture(&mut self, ctx: &egui::Context) {
-        let pending = {
+        let (pending, pending_sample) = {
             let mut s = self.shared.lock().unwrap();
             if !s.has_preview {
                 self.preview_texture = None;
             }
-            s.pending_preview.take()
+            (s.pending_preview.take(), s.pending_bili_sample.take())
         };
         if let Some(img) = pending {
             let color_image = ColorImage::from_rgba_unmultiplied(
@@ -1165,11 +1613,23 @@ impl WorkshopApp {
                 TextureOptions::LINEAR,
             ));
         }
+        if let Some(img) = pending_sample {
+            let color_image = ColorImage::from_rgba_unmultiplied(
+                [img.width as usize, img.height as usize],
+                &img.rgba,
+            );
+            self.bili_sample_texture = Some(ctx.load_texture(
+                "bili-sample-frame",
+                color_image,
+                TextureOptions::LINEAR,
+            ));
+        }
     }
 }
 
 impl Drop for WorkshopApp {
     fn drop(&mut self) {
+        self.persist_config();
         self.stop_live_buffering();
         self.stop_with_reason(None, StatusKind::Idle);
     }
@@ -1188,11 +1648,16 @@ fn run_capture_loop(
     cursor_reset: Arc<AtomicU64>,
     preview_refresh_requested: Arc<AtomicBool>,
     auto_advance_enabled: Arc<AtomicBool>,
+    volume_bits: Arc<AtomicU32>,
+    replay_gen: Arc<AtomicU64>,
     stop_flag: Arc<AtomicBool>,
     ctx: egui::Context,
 ) {
     let mut gate = VoiceGate::with_miss_limit(RUNTIME_MISS_LIMIT);
     let mut audio = VoiceAudioPlayer::new();
+    audio.set_volume(f32::from_bits(volume_bits.load(Ordering::SeqCst)));
+    let mut seen_volume_bits = volume_bits.load(Ordering::SeqCst);
+    let mut seen_replay_gen = replay_gen.load(Ordering::SeqCst);
     let mut cursor: Option<u32> = None;
     let mut last_cursor_activity: Option<Instant> = None;
     let mut seen_reset_gen = cursor_reset.load(Ordering::SeqCst);
@@ -1285,6 +1750,31 @@ fn run_capture_loop(
 
     while is_active() {
         let tick_start = Instant::now();
+
+        let cur_vol_bits = volume_bits.load(Ordering::SeqCst);
+        if cur_vol_bits != seen_volume_bits {
+            seen_volume_bits = cur_vol_bits;
+            audio.set_volume(f32::from_bits(cur_vol_bits));
+        }
+
+        let cur_replay = replay_gen.load(Ordering::SeqCst);
+        if cur_replay != seen_replay_gen {
+            seen_replay_gen = cur_replay;
+            match audio.replay_last() {
+                Ok(Some(rel)) => {
+                    logger::info("audio", format!("用户触发重播：{rel}"));
+                    let mut s = shared.lock().unwrap();
+                    s.status_text = format!("正在重播：{rel}");
+                    s.status_kind = StatusKind::Playing;
+                    ctx.request_repaint();
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    logger::warn("audio", format!("重播失败：{err}"));
+                }
+            }
+        }
+
         let pack = pack_slot.read().unwrap().clone();
         if pack.entries.len() != last_pack_len {
             // New live-parsed lines arrived: invalidate cached frame match so the
@@ -1451,25 +1941,37 @@ fn run_capture_loop(
                     }
                     if has_text && ocr_preview != last_logged_ocr {
                         last_logged_ocr = ocr_preview.clone();
+                        let engine_tag = if onnx_engine.is_some() {
+                            ocr_model.as_str()
+                        } else {
+                            "system-native"
+                        };
                         let res_tag = match &resolution {
-                            SubtitleResolution::Matched(m) => format!("命中({})", m.entry_id),
+                            SubtitleResolution::Matched(m) => match m.kind {
+                                SubtitleMatchKind::Exact => format!("精确命中({})", &m.entry_id[..m.entry_id.len().min(8)]),
+                                SubtitleMatchKind::Fuzzy => format!("容错命中({})", &m.entry_id[..m.entry_id.len().min(8)]),
+                            },
                             SubtitleResolution::Ambiguous(_) => "歧义".to_string(),
                             SubtitleResolution::NoMatch => "未匹配".to_string(),
                         };
                         logger::info(
                             "ocr",
-                            format!(
-                                "[{} | {}ms | {}] {}",
-                                if onnx_engine.is_some() {
-                                    ocr_model.as_str()
-                                } else {
-                                    "system-native"
-                                },
-                                ocr_ms,
-                                res_tag,
-                                ocr_preview
-                            ),
+                            format!("[{engine_tag} | {ocr_ms}ms | {res_tag}] {ocr_preview}"),
                         );
+                        if let Ok(mut s) = shared.lock() {
+                            if s.ocr_diag.len() >= 8 {
+                                s.ocr_diag.pop_front();
+                            }
+                            let now_ts = logger::format_local_timestamp(std::time::SystemTime::now());
+                            let hhmmss = now_ts.get(11..19).unwrap_or(&now_ts).to_string();
+                            s.ocr_diag.push_back(OcrDiagEntry {
+                                time: hhmmss,
+                                engine: engine_tag.to_string(),
+                                ms: ocr_ms,
+                                outcome: res_tag,
+                                text: ocr_preview.clone(),
+                            });
+                        }
                     }
                     last_frame_hash = Some(frame_sig);
                     last_resolution = Some((ocr_preview.clone(), has_text, resolution.clone()));
@@ -1929,17 +2431,29 @@ impl eframe::App for WorkshopApp {
                 source_mode: s.source_mode,
                 has_pack: s.pack.is_some(),
                 pack_path: s.pack_path.clone(),
+                recent_packs: s.config.recent_packs.clone(),
+                recent_bili: s.config.recent_bili.clone(),
                 package_status: s.package_status.clone(),
                 is_loading_pack: s.is_loading_pack,
                 tools: s.tools.clone(),
+                tool_download: s.tool_download.clone(),
                 bili_auth_choice: s.bili_auth_choice,
                 bili_enable_vocal_sep: s.bili_enable_vocal_sep,
+                bili_use_silero_vad: s.bili_use_silero_vad,
+                bili_crop_top: s.bili_crop_top,
+                bili_crop_height: s.bili_crop_height,
                 bili_is_probing: s.bili_is_probing,
                 bili_probe_notice: s.bili_probe_notice.clone(),
                 bili_video: s.bili_video.clone(),
                 live_matched_video_sec: s.live_matched_video_sec,
                 live_session_active,
                 live_status: live_status.clone(),
+                show_bili_crop_modal: s.show_bili_crop_modal,
+                bili_sample_loading: s.bili_sample_loading,
+                bili_sample_size: s.bili_sample_size,
+                show_cache_manager: s.show_cache_manager,
+                cached_sessions: s.cached_sessions.clone(),
+                cache_notice: s.cache_notice.clone(),
                 windows: s.windows.clone(),
                 show_window_picker: s.show_window_picker,
                 is_fetching_windows: s.is_fetching_windows,
@@ -1956,20 +2470,35 @@ impl eframe::App for WorkshopApp {
                 last_matched_file: s.last_matched_file.clone(),
                 cursor_order: s.cursor_order,
                 auto_advance_space: s.auto_advance_space,
+                hotkeys_enabled: s.hotkeys_enabled,
+                volume: s.volume,
+                compact_hud: s.compact_hud,
                 permission_needed: s.permission_needed,
+                ocr_diag: s.ocr_diag.iter().cloned().collect(),
                 selected_ocr_model: s.selected_ocr_model,
                 show_model_manager: s.show_model_manager,
                 show_log_viewer: s.show_log_viewer,
                 active_download: s.active_download.clone(),
+                vad_download: s.vad_download.clone(),
                 model_notice: s.model_notice.clone(),
             }
         };
 
         let mut want_source_mode: Option<VoiceSourceMode> = None;
         let mut want_choose_pack = false;
+        let mut want_load_pack_path: Option<PathBuf> = None;
         let mut want_refresh_tools = false;
         let mut want_open_tools_dir = false;
+        let mut want_download_tool: Option<DownloadableTool> = None;
+        let mut want_cancel_tool_download = false;
         let mut want_open_bili_cache = false;
+        let mut want_open_cache_manager = false;
+        let mut want_close_cache_manager = false;
+        let mut want_delete_cache: Option<PathBuf> = None;
+        let mut want_clear_all_caches = false;
+        let mut want_export_cache: Option<PathBuf> = None;
+        let mut want_capture_bili_sample = false;
+        let mut want_close_bili_crop = false;
         let mut want_pick_cookies_file = false;
         let mut want_probe_bili = false;
         let mut want_start_live = false;
@@ -1979,6 +2508,9 @@ impl eframe::App for WorkshopApp {
         let mut want_open_model_manager = false;
         let mut want_close_model_manager = false;
         let mut want_open_models_dir = false;
+        let mut want_download_vad = false;
+        let mut want_cancel_vad_download = false;
+        let mut want_delete_vad = false;
         let mut want_open_log_viewer = false;
         let mut want_close_log_viewer = false;
         let mut want_open_logs_dir = false;
@@ -1994,11 +2526,136 @@ impl eframe::App for WorkshopApp {
         let mut want_preset: Option<SubtitlePreset> = None;
         let mut want_reset_cursor = false;
         let mut new_auto_advance: Option<bool> = None;
+        let mut new_hotkeys_enabled: Option<bool> = None;
+        let mut new_volume: Option<f32> = None;
+        let mut want_replay = false;
+        let mut want_toggle_compact: Option<bool> = None;
         let mut want_start = false;
         let mut want_stop = false;
         let mut picked_window: Option<ShareableWindow> = None;
         let mut close_picker = false;
         let mut new_selection: Option<NormalizedRect> = None;
+        let mut want_persist_config = false;
+
+        // Global hotkey polling (edge-triggered, works even while Genshin is foreground)
+        if snapshot.hotkeys_enabled {
+            ctx.request_repaint_after(Duration::from_millis(80));
+            let cur_mask = platform::poll_hotkey_mask();
+            let actions = platform::decode_hotkey_edges(self.last_hotkey_mask, cur_mask);
+            self.last_hotkey_mask = cur_mask;
+            for act in actions {
+                match act {
+                    GlobalHotkeyAction::ToggleStartStop => {
+                        if snapshot.is_running {
+                            want_stop = true;
+                        } else if snapshot.can_start() {
+                            want_start = true;
+                        }
+                    }
+                    GlobalHotkeyAction::ReplayLast => {
+                        if snapshot.is_running {
+                            want_replay = true;
+                        }
+                    }
+                    GlobalHotkeyAction::BiliSeekBack => {
+                        if snapshot.live_session_active {
+                            want_nudge_live = Some(-30.0);
+                        }
+                    }
+                    GlobalHotkeyAction::BiliSeekForward => {
+                        if snapshot.live_session_active {
+                            want_nudge_live = Some(30.0);
+                        }
+                    }
+                }
+            }
+        } else {
+            self.last_hotkey_mask = 0;
+        }
+
+        // Compact Always-on-Top Floating HUD Mode
+        if snapshot.compact_hud {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) =
+                        ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        5.0,
+                        snapshot.status_kind.color(),
+                    );
+                    let ocr_display = if snapshot.last_ocr_text.is_empty() {
+                        snapshot.status_text.as_str()
+                    } else {
+                        snapshot.last_ocr_text.as_str()
+                    };
+                    let truncated: String = ocr_display.chars().take(30).collect();
+                    ui.strong(truncated);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("展开主界面").clicked() {
+                            want_toggle_compact = Some(false);
+                        }
+                        if snapshot.live_session_active {
+                            if let Some(st) = &snapshot.live_status {
+                                let cur = snapshot
+                                    .live_matched_video_sec
+                                    .unwrap_or(st.current_target_sec);
+                                ui.small(
+                                    egui::RichText::new(format!(
+                                        "{} / {}",
+                                        bilibili_live::format_time_hms(cur),
+                                        bilibili_live::format_time_hms(st.buffered_until_sec)
+                                    ))
+                                    .monospace()
+                                    .weak(),
+                                );
+                            }
+                        }
+                    });
+                });
+
+                ui.horizontal(|ui| {
+                    if snapshot.is_running {
+                        if ui.button("停止").clicked() {
+                            want_stop = true;
+                        }
+                        if ui.button("重播").clicked() {
+                            want_replay = true;
+                        }
+                    } else if ui
+                        .add_enabled(snapshot.can_start(), egui::Button::new("开始播放"))
+                        .clicked()
+                    {
+                        want_start = true;
+                    }
+
+                    if snapshot.live_session_active {
+                        if ui.small_button("⏪ -30s").clicked() {
+                            want_nudge_live = Some(-30.0);
+                        }
+                        if ui.small_button("⏩ +30s").clicked() {
+                            want_nudge_live = Some(30.0);
+                        }
+                    }
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut vol_pct = (snapshot.volume * 100.0).round();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut vol_pct, 0.0..=200.0)
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                            .changed()
+                        {
+                            new_volume = Some(vol_pct / 100.0);
+                        }
+                        ui.small("音量");
+                    });
+                });
+            });
+        } else {
 
         // Bottom bar
         egui::TopBottomPanel::bottom("bottom_bar")
@@ -2039,6 +2696,9 @@ impl eframe::App for WorkshopApp {
                 ui.horizontal(|ui| {
                     ui.heading("提瓦特伴音 (teyvat-dub)");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("置顶小窗").clicked() {
+                            want_toggle_compact = Some(true);
+                        }
                         ui.weak(platform::platform_label());
                     });
                 });
@@ -2098,6 +2758,30 @@ impl eframe::App for WorkshopApp {
                                         .weak(),
                                 );
                             }
+                            if !snapshot.recent_packs.is_empty() {
+                                ui.horizontal(|ui| {
+                                    ui.small("最近使用：");
+                                    egui::ComboBox::from_id_salt("recent_packs_combo")
+                                        .selected_text("从历史记录快速切换…")
+                                        .width(360.0)
+                                        .show_ui(ui, |ui| {
+                                            for p in &snapshot.recent_packs {
+                                                let label = PathBuf::from(p)
+                                                    .file_name()
+                                                    .and_then(|n| n.to_str())
+                                                    .unwrap_or(p)
+                                                    .to_string();
+                                                if ui
+                                                    .selectable_label(p == &snapshot.pack_path, label)
+                                                    .on_hover_text(p)
+                                                    .clicked()
+                                                {
+                                                    want_load_pack_path = Some(PathBuf::from(p));
+                                                }
+                                            }
+                                        });
+                                });
+                            }
                         }
                         VoiceSourceMode::BilibiliLive => {
                             // External tools status bar
@@ -2153,9 +2837,45 @@ impl eframe::App for WorkshopApp {
                                         if ui.small_button("重新检测").clicked() {
                                             want_refresh_tools = true;
                                         }
+                                        if snapshot.tools.ffmpeg.is_none()
+                                            && ui
+                                                .add_enabled(
+                                                    snapshot.tool_download.is_none(),
+                                                    egui::Button::new("一键下载 ffmpeg").small(),
+                                                )
+                                                .clicked()
+                                        {
+                                            want_download_tool = Some(DownloadableTool::Ffmpeg);
+                                        }
+                                        if snapshot.tools.yt_dlp.is_none()
+                                            && ui
+                                                .add_enabled(
+                                                    snapshot.tool_download.is_none(),
+                                                    egui::Button::new("一键下载 yt-dlp").small(),
+                                                )
+                                                .clicked()
+                                        {
+                                            want_download_tool = Some(DownloadableTool::YtDlp);
+                                        }
                                     },
                                 );
                             });
+
+                            if let Some(dl) = &snapshot.tool_download {
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.small(format!(
+                                        "正在下载 {}：{:.1} / {:.1} MB",
+                                        dl.tool.display_name(),
+                                        dl.downloaded_bytes as f64 / (1024.0 * 1024.0),
+                                        dl.total_bytes as f64 / (1024.0 * 1024.0),
+                                    ));
+                                    if ui.small_button("取消").clicked() {
+                                        want_cancel_tool_download = true;
+                                    }
+                                });
+                                ui.add(egui::ProgressBar::new(dl.fraction()).show_percentage());
+                            }
 
                             if let Some(missing) = snapshot.tools.missing_required_summary() {
                                 ui.small(
@@ -2204,6 +2924,40 @@ impl eframe::App for WorkshopApp {
                                     ui.spinner();
                                 }
                             });
+
+                            if !snapshot.recent_bili.is_empty() {
+                                ui.horizontal(|ui| {
+                                    ui.small("历史续播：");
+                                    egui::ComboBox::from_id_salt("recent_bili_combo")
+                                        .selected_text("选择历史 B 站视频（自动续播上次进度）…")
+                                        .width(420.0)
+                                        .show_ui(ui, |ui| {
+                                            for item in &snapshot.recent_bili {
+                                                let title_short: String =
+                                                    item.title.chars().take(24).collect();
+                                                let label = format!(
+                                                    "[{}] {} P{} · {}",
+                                                    bilibili_live::format_time_hms(item.last_sec),
+                                                    title_short,
+                                                    item.page,
+                                                    item.bvid
+                                                );
+                                                if ui.selectable_label(false, label).clicked() {
+                                                    let mut s = self.shared.lock().unwrap();
+                                                    s.bili_url_input = format!(
+                                                        "{}?t={}",
+                                                        item.url.split('?').next().unwrap_or(&item.url),
+                                                        item.last_sec.floor() as u64
+                                                    );
+                                                    s.bili_page_input = item.page.to_string();
+                                                    s.bili_start_time_input =
+                                                        bilibili_live::format_time_hms(item.last_sec);
+                                                    want_probe_bili = true;
+                                                }
+                                            }
+                                        });
+                                });
+                            }
 
                             // Collapsible optional login & vocal separation settings
                             egui::CollapsingHeader::new("可选增强：B 站登录态与人声分离（默认免登录 · 音频直出）")
@@ -2389,7 +3143,13 @@ impl eframe::App for WorkshopApp {
                                     } else if ui.button("开始实时缓冲").clicked() {
                                         want_start_live = true;
                                     }
-                                    if ui.small_button("打开缓存包目录").clicked() {
+                                    if ui.small_button("预览字幕区").clicked() {
+                                        want_capture_bili_sample = true;
+                                    }
+                                    if ui.small_button("管理缓存 / 导出").clicked() {
+                                        want_open_cache_manager = true;
+                                    }
+                                    if ui.small_button("打开缓存目录").clicked() {
                                         want_open_bili_cache = true;
                                     }
                                 });
@@ -2841,6 +3601,26 @@ impl eframe::App for WorkshopApp {
                     }
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
+                        ui.label("语音音量：");
+                        let mut vol_pct = (snapshot.volume * 100.0).round();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut vol_pct, 0.0..=200.0)
+                                    .suffix("%")
+                                    .max_decimals(0),
+                            )
+                            .changed()
+                        {
+                            new_volume = Some(vol_pct / 100.0);
+                        }
+                        if ui
+                            .add_enabled(snapshot.is_running, egui::Button::new("重播上一句").small())
+                            .clicked()
+                        {
+                            want_replay = true;
+                        }
+                    });
+                    ui.horizontal_wrapped(|ui| {
                         let mut enabled = snapshot.auto_advance_space;
                         if ui
                             .checkbox(&mut enabled, "语音播完自动按空格下一句")
@@ -2857,6 +3637,48 @@ impl eframe::App for WorkshopApp {
                             .weak(),
                         );
                     });
+                    ui.horizontal_wrapped(|ui| {
+                        let mut hk = snapshot.hotkeys_enabled;
+                        if ui
+                            .checkbox(
+                                &mut hk,
+                                if cfg!(target_os = "macos") {
+                                    "全局快捷键（Ctrl+Option+P 启停 · R 重播 · ←/→ 微调±30s）"
+                                } else {
+                                    "全局快捷键（Ctrl+Alt+P 启停 · R 重播 · ←/→ 微调±30s）"
+                                },
+                            )
+                            .changed()
+                        {
+                            new_hotkeys_enabled = Some(hk);
+                        }
+                    });
+                    if !snapshot.ocr_diag.is_empty() {
+                        egui::CollapsingHeader::new(format!(
+                            "最近识别诊断（近 {} 次）",
+                            snapshot.ocr_diag.len()
+                        ))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            for item in snapshot.ocr_diag.iter().rev() {
+                                let color = if item.outcome.contains("命中") {
+                                    Color32::from_rgb(46, 174, 96)
+                                } else if item.outcome.contains("歧义") {
+                                    Color32::from_rgb(230, 148, 36)
+                                } else {
+                                    ui.visuals().weak_text_color()
+                                };
+                                ui.small(
+                                    egui::RichText::new(format!(
+                                        "[{}] {} {}ms [{}] {}",
+                                        item.time, item.engine, item.ms, item.outcome, item.text
+                                    ))
+                                    .monospace()
+                                    .color(color),
+                                );
+                            }
+                        });
+                    }
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
                         let log_path = logger::log_file_path();
@@ -2877,6 +3699,7 @@ impl eframe::App for WorkshopApp {
                 });
             });
         });
+        } // end full main view (!snapshot.compact_hud)
 
         // Window picker modal
         if snapshot.show_window_picker {
@@ -3121,6 +3944,73 @@ impl eframe::App for WorkshopApp {
                                     }
                                 });
                             }
+
+                            // Optional Silero VAD v5 model for clean Bilibili live speech slicing
+                            ui.add_space(4.0);
+                            let vad_installed = vad_engine::is_installed(models_dir);
+                            let vad_frame = egui::Frame::group(ui.style())
+                                .rounding(Rounding::same(8.0))
+                                .inner_margin(egui::Margin::same(10.0))
+                                .stroke(if vad_installed && snapshot.bili_use_silero_vad {
+                                    Stroke::new(1.5_f32, Color32::from_rgb(56, 132, 244))
+                                } else {
+                                    ui.visuals().widgets.noninteractive.bg_stroke
+                                });
+                            vad_frame.show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.strong("Silero VAD v5");
+                                    ui.colored_label(
+                                        Color32::from_rgb(56, 132, 244),
+                                        "[可选 · 实时切句人声检测]",
+                                    );
+                                    ui.small(
+                                        egui::RichText::new("约 2.1 MB").monospace().weak(),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if snapshot.vad_download.is_some() {
+                                                if ui.button("取消下载").clicked() {
+                                                    want_cancel_vad_download = true;
+                                                }
+                                            } else if vad_installed {
+                                                if ui.button("删除").clicked() {
+                                                    want_delete_vad = true;
+                                                }
+                                                let mut use_vad = snapshot.bili_use_silero_vad;
+                                                if ui
+                                                    .checkbox(&mut use_vad, "启用")
+                                                    .changed()
+                                                {
+                                                    self.shared.lock().unwrap().bili_use_silero_vad =
+                                                        use_vad;
+                                                    want_persist_config = true;
+                                                }
+                                            } else if ui.button("下载模型").clicked() {
+                                                want_download_vad = true;
+                                            }
+                                        },
+                                    );
+                                });
+                                ui.label("纯 Rust 神经网络语音活动检测，可在 B 站直出模式（带 BGM）下更精准区分人声与背景音乐边界。");
+                                ui.small(
+                                    egui::RichText::new(
+                                        "纯 CPU 推理 · 极低占用 · 未安装时自动使用内置能量切点",
+                                    )
+                                    .monospace()
+                                    .weak(),
+                                );
+                                if let Some(vdl) = &snapshot.vad_download {
+                                    ui.add_space(4.0);
+                                    ui.small(format!(
+                                        "正在下载 Silero VAD：{:.2} / {:.2} MB",
+                                        vdl.downloaded_bytes as f64 / (1024.0 * 1024.0),
+                                        vdl.total_bytes as f64 / (1024.0 * 1024.0),
+                                    ));
+                                    ui.add(egui::ProgressBar::new(vdl.fraction()).show_percentage());
+                                }
+                            });
                         });
 
                     ui.separator();
@@ -3213,12 +4103,262 @@ impl eframe::App for WorkshopApp {
             }
         }
 
+        // Bilibili video subtitle crop preview modal
+        if snapshot.show_bili_crop_modal {
+            let mut open = true;
+            egui::Window::new("B 站视频字幕区预览与裁剪")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([640.0, 480.0])
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.weak("若视频带上下黑边（如 21:9 压成 16:9），可微调蓝色字幕裁剪带，让实时硬字幕 OCR 精准覆盖对白。");
+                    let desired = Vec2::new(ui.available_width(), 300.0);
+                    let (canvas_rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
+                    let painter = ui.painter_at(canvas_rect);
+                    painter.rect_filled(
+                        canvas_rect,
+                        Rounding::same(8.0),
+                        Color32::from_rgb(20, 22, 26),
+                    );
+
+                    if let (Some(tex), Some((iw, ih))) =
+                        (&self.bili_sample_texture, snapshot.bili_sample_size)
+                    {
+                        let fit_rel = crop_geometry::aspect_fit_rect(
+                            iw as f64,
+                            ih as f64,
+                            canvas_rect.width() as f64,
+                            canvas_rect.height() as f64,
+                        );
+                        let fit_rect = Rect::from_min_size(
+                            Pos2::new(
+                                canvas_rect.min.x + fit_rel.x as f32,
+                                canvas_rect.min.y + fit_rel.y as f32,
+                            ),
+                            Vec2::new(fit_rel.width as f32, fit_rel.height as f32),
+                        );
+                        painter.image(
+                            tex.id(),
+                            fit_rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                        let crop_rect = Rect::from_min_size(
+                            Pos2::new(
+                                fit_rect.min.x,
+                                fit_rect.min.y + snapshot.bili_crop_top * fit_rect.height(),
+                            ),
+                            Vec2::new(
+                                fit_rect.width(),
+                                snapshot.bili_crop_height * fit_rect.height(),
+                            ),
+                        );
+                        painter.rect_filled(
+                            crop_rect,
+                            Rounding::ZERO,
+                            Color32::from_rgba_unmultiplied(64, 156, 255, 55),
+                        );
+                        painter.rect_stroke(
+                            crop_rect,
+                            Rounding::ZERO,
+                            Stroke::new(2.0_f32, Color32::from_rgb(64, 156, 255)),
+                        );
+                    } else {
+                        let msg = if snapshot.bili_sample_loading {
+                            "正在从 B 站抓取当前时间点的示例帧…"
+                        } else {
+                            "点击下方“重新抓帧”预览视频画面"
+                        };
+                        painter.text(
+                            canvas_rect.center(),
+                            egui::Align2::CENTER_CENTER,
+                            msg,
+                            egui::FontId::proportional(14.0),
+                            Color32::from_gray(200),
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    let mut top_pct = snapshot.bili_crop_top * 100.0;
+                    let mut height_pct = snapshot.bili_crop_height * 100.0;
+                    let mut changed = false;
+                    ui.horizontal(|ui| {
+                        ui.label("顶部起始：");
+                        if ui
+                            .add(egui::Slider::new(&mut top_pct, 45.0..=90.0).suffix("%").max_decimals(0))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.label("裁剪高度：");
+                        let max_h = (100.0 - top_pct).max(10.0);
+                        if height_pct > max_h {
+                            height_pct = max_h;
+                            changed = true;
+                        }
+                        if ui
+                            .add(egui::Slider::new(&mut height_pct, 10.0..=max_h).suffix("%").max_decimals(0))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                    if changed {
+                        let mut s = self.shared.lock().unwrap();
+                        s.bili_crop_top = (top_pct / 100.0).clamp(0.0, 0.90);
+                        s.bili_crop_height = (height_pct / 100.0).clamp(0.08, 1.0 - s.bili_crop_top);
+                        want_persist_config = true;
+                    }
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        if ui.button("恢复默认（底部 25%）").clicked() {
+                            let mut s = self.shared.lock().unwrap();
+                            s.bili_crop_top = 0.75;
+                            s.bili_crop_height = 0.25;
+                            want_persist_config = true;
+                        }
+                        if ui
+                            .add_enabled(!snapshot.bili_sample_loading, egui::Button::new("重新抓帧"))
+                            .clicked()
+                        {
+                            want_capture_bili_sample = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("完成").clicked() {
+                                want_close_bili_crop = true;
+                            }
+                        });
+                    });
+                });
+            if !open {
+                want_close_bili_crop = true;
+            }
+        }
+
+        // Bilibili cache manager & standalone voice pack exporter modal
+        if snapshot.show_cache_manager {
+            let mut open = true;
+            let total_mb: f64 = snapshot
+                .cached_sessions
+                .iter()
+                .map(|c| c.size_bytes as f64 / (1024.0 * 1024.0))
+                .sum();
+            egui::Window::new("B 站实时缓存管理与语音包导出")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([640.0, 440.0])
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(format!(
+                            "共 {} 个缓存项目，总占用约 {:.1} MB",
+                            snapshot.cached_sessions.len(),
+                            total_mb
+                        ));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(
+                                    !snapshot.cached_sessions.is_empty(),
+                                    egui::Button::new("清理全部缓存"),
+                                )
+                                .clicked()
+                            {
+                                want_clear_all_caches = true;
+                            }
+                            if ui.small_button("打开 cache 目录").clicked() {
+                                want_open_bili_cache = true;
+                            }
+                        });
+                    });
+                    if let Some((msg, kind)) = &snapshot.cache_notice {
+                        ui.colored_label(kind.color(), msg);
+                    }
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .max_height(310.0)
+                        .show(ui, |ui| {
+                            if snapshot.cached_sessions.is_empty() {
+                                ui.weak("暂无 B 站实时解析缓存。");
+                            } else {
+                                for item in &snapshot.cached_sessions {
+                                    ui.group(|ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.vertical(|ui| {
+                                                ui.strong(&item.title);
+                                                ui.small(
+                                                    egui::RichText::new(format!(
+                                                        "{} · {} 句 · {:.1} MB",
+                                                        item.folder_name,
+                                                        item.entries_count,
+                                                        item.size_bytes as f64 / (1024.0 * 1024.0)
+                                                    ))
+                                                    .monospace()
+                                                    .weak(),
+                                                );
+                                            });
+                                            ui.with_layout(
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("删除").clicked() {
+                                                        want_delete_cache = Some(item.path.clone());
+                                                    }
+                                                    if ui
+                                                        .add_enabled(
+                                                            item.entries_count > 0,
+                                                            egui::Button::new("导出为本地语音包…")
+                                                                .small(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        want_export_cache = Some(item.path.clone());
+                                                    }
+                                                },
+                                            );
+                                        });
+                                    });
+                                }
+                            }
+                        });
+
+                    ui.separator();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("关闭").clicked() {
+                            want_close_cache_manager = true;
+                        }
+                    });
+                });
+            if !open {
+                want_close_cache_manager = true;
+            }
+        }
+
         // Dispatch UI actions
         if close_picker {
             self.shared.lock().unwrap().show_window_picker = false;
         }
+        if let Some(compact) = want_toggle_compact {
+            self.set_compact_hud(compact, ctx);
+        }
+        if let Some(vol) = new_volume {
+            self.set_volume(vol);
+        }
+        if want_replay {
+            self.trigger_replay();
+        }
+        if let Some(hk) = new_hotkeys_enabled {
+            self.shared.lock().unwrap().hotkeys_enabled = hk;
+            want_persist_config = true;
+        }
         if let Some(mode) = want_source_mode {
             self.set_source_mode(mode);
+        }
+        if let Some(path) = want_load_pack_path {
+            self.load_package_path(path);
         }
         if want_refresh_tools {
             self.refresh_external_tools();
@@ -3226,8 +4366,47 @@ impl eframe::App for WorkshopApp {
         if want_open_tools_dir {
             self.open_tools_folder();
         }
+        if let Some(tool) = want_download_tool {
+            self.start_tool_download(tool);
+        }
+        if want_cancel_tool_download {
+            self.cancel_tool_download();
+        }
         if want_open_bili_cache {
             self.open_bili_cache_folder();
+        }
+        if want_open_cache_manager {
+            self.open_cache_manager();
+        }
+        if want_close_cache_manager {
+            self.shared.lock().unwrap().show_cache_manager = false;
+        }
+        if let Some(dir) = want_delete_cache {
+            self.delete_cached_item(dir);
+        }
+        if want_clear_all_caches {
+            self.clear_all_caches();
+        }
+        if let Some(dir) = want_export_cache {
+            self.export_cache_folder(dir);
+        }
+        if want_capture_bili_sample {
+            self.capture_bili_sample_frame();
+        }
+        if want_close_bili_crop {
+            self.shared.lock().unwrap().show_bili_crop_modal = false;
+        }
+        if want_download_vad {
+            self.start_vad_download();
+        }
+        if want_cancel_vad_download {
+            self.cancel_vad_download();
+        }
+        if want_delete_vad {
+            self.delete_vad_model();
+        }
+        if want_persist_config {
+            self.persist_config();
         }
         if want_pick_cookies_file {
             self.pick_cookies_file();
@@ -3340,17 +4519,29 @@ struct UiSnapshot {
     source_mode: VoiceSourceMode,
     has_pack: bool,
     pack_path: String,
+    recent_packs: Vec<String>,
+    recent_bili: Vec<RecentBiliItem>,
     package_status: String,
     is_loading_pack: bool,
     tools: ExternalTools,
+    tool_download: Option<ToolDownloadProgress>,
     bili_auth_choice: AuthChoice,
     bili_enable_vocal_sep: bool,
+    bili_use_silero_vad: bool,
+    bili_crop_top: f32,
+    bili_crop_height: f32,
     bili_is_probing: bool,
     bili_probe_notice: Option<(String, StatusKind)>,
     bili_video: Option<BiliVideoInfo>,
     live_matched_video_sec: Option<f64>,
     live_session_active: bool,
     live_status: Option<LiveStatusSnapshot>,
+    show_bili_crop_modal: bool,
+    bili_sample_loading: bool,
+    bili_sample_size: Option<(u32, u32)>,
+    show_cache_manager: bool,
+    cached_sessions: Vec<CacheSessionSummary>,
+    cache_notice: Option<(String, StatusKind)>,
     windows: Vec<ShareableWindow>,
     show_window_picker: bool,
     is_fetching_windows: bool,
@@ -3367,11 +4558,16 @@ struct UiSnapshot {
     last_matched_file: String,
     cursor_order: Option<u32>,
     auto_advance_space: bool,
+    hotkeys_enabled: bool,
+    volume: f32,
+    compact_hud: bool,
     permission_needed: bool,
+    ocr_diag: Vec<OcrDiagEntry>,
     selected_ocr_model: OcrModelId,
     show_model_manager: bool,
     show_log_viewer: bool,
     active_download: Option<DownloadProgress>,
+    vad_download: Option<VadDownloadProgress>,
     model_notice: Option<(String, StatusKind)>,
 }
 

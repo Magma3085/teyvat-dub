@@ -4,8 +4,10 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::app_config::{self, AppConfig, RecentBiliItem, SavedSourceMode};
 use crate::app_paths;
 use crate::bilibili_live;
+use crate::vad_engine;
 use crate::core::crop_geometry::{self, NormalizedRect, PixelRect, RectF, SubtitlePreset};
 use crate::core::ocr_grouping::{group_ocr_lines, OcrBox, OcrRawItem};
 use crate::core::pack_loader;
@@ -1406,6 +1408,60 @@ WEBVTT
     ctx.expect(
         matches!(res, SubtitleResolution::Matched(_)),
         "实时合并后的语音包可立即精确匹配字幕",
+    );
+
+    // Export cache as standalone pack and verify loadability
+    let idx_bytes = serde_json::to_vec_pretty(&merged.to_player_index()).unwrap();
+    let _ = fs::write(live_root.join("player-index.json"), idx_bytes);
+    let export_dir = workspace.join("exported-standalone-pack");
+    ctx.equal(
+        bilibili_live::export_cache_as_pack(&live_root, &export_dir),
+        Ok(2),
+        "实时缓存可一键导出为 2 条目的独立本地语音包",
+    );
+    ctx.expect(
+        pack_loader::load_voice_pack(&export_dir)
+            .map(|p| p.entries.len() == 2)
+            .unwrap_or(false),
+        "导出的独立本地语音包通过完整 pack_loader 校验",
+    );
+
+    // Config persistence & recent history round-trip
+    let cfg_dir = workspace.join("cfg-test");
+    let _ = fs::create_dir_all(&cfg_dir);
+    let mut cfg = AppConfig::default();
+    cfg.source_mode = SavedSourceMode::BilibiliLive;
+    cfg.volume = 1.45;
+    cfg.push_recent_pack("/tmp/pack-a");
+    cfg.upsert_recent_bili(RecentBiliItem {
+        bvid: "BV1UDyCzAEY8".to_string(),
+        url: "https://www.bilibili.com/video/BV1UDyCzAEY8/".to_string(),
+        page: 1,
+        title: "测试视频".to_string(),
+        last_sec: 1485.0,
+    });
+    cfg.update_bili_resume_sec("BV1UDyCzAEY8", 1, 1520.0);
+    app_config::save_to(&cfg_dir, &cfg);
+    let loaded_cfg = app_config::load_from(&cfg_dir);
+    ctx.equal(loaded_cfg.source_mode, SavedSourceMode::BilibiliLive, "配置记住配音来源模式");
+    ctx.equal(loaded_cfg.last_bili_start_sec, 1520.0, "配置记住 B 站上次续播秒数");
+    ctx.equal(loaded_cfg.recent_packs.len(), 1, "配置记住最近本地提取包历史");
+    ctx.equal(loaded_cfg.recent_bili.len(), 1, "配置记住最近 B 站历史");
+
+    // Global hotkey edge decoding
+    let edges = platform::decode_hotkey_edges(0b0001, 0b0101);
+    ctx.equal(
+        edges,
+        vec![platform::GlobalHotkeyAction::BiliSeekBack],
+        "全局快捷键仅在按下上升沿触发对应动作",
+    );
+
+    // Silero VAD metadata integrity
+    ctx.expect(
+        vad_engine::SILERO_VAD_URL.starts_with("https://")
+            && vad_engine::SILERO_VAD_SHA256.len() == 64
+            && vad_engine::SILERO_VAD_BYTES > 1_000_000,
+        "Silero VAD v5 下载源与 SHA-256 校验元数据合法",
     );
 }
 

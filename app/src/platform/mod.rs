@@ -328,6 +328,47 @@ pub fn send_space_if_foreground(window_id: u64) -> Result<AutoAdvanceOutcome, St
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GlobalHotkeyAction {
+    ToggleStartStop,
+    ReplayLast,
+    BiliSeekBack,
+    BiliSeekForward,
+}
+
+pub fn poll_hotkey_mask() -> u32 {
+    #[cfg(target_os = "macos")]
+    {
+        macos::poll_hotkey_mask()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        windows::poll_hotkey_mask()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        0
+    }
+}
+
+pub fn decode_hotkey_edges(prev_mask: u32, cur_mask: u32) -> Vec<GlobalHotkeyAction> {
+    let rising = cur_mask & !prev_mask;
+    let mut actions = Vec::new();
+    if (rising & 1) != 0 {
+        actions.push(GlobalHotkeyAction::ToggleStartStop);
+    }
+    if (rising & 2) != 0 {
+        actions.push(GlobalHotkeyAction::ReplayLast);
+    }
+    if (rising & 4) != 0 {
+        actions.push(GlobalHotkeyAction::BiliSeekBack);
+    }
+    if (rising & 8) != 0 {
+        actions.push(GlobalHotkeyAction::BiliSeekForward);
+    }
+    actions
+}
+
 pub fn recognize_rgba(
     rgba: &[u8],
     width: u32,

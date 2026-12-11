@@ -4,6 +4,7 @@
 )]
 
 mod app;
+mod app_config;
 mod app_paths;
 mod audio;
 mod bilibili_live;
@@ -13,6 +14,7 @@ mod external_tools;
 mod logger;
 mod ocr_engine;
 mod platform;
+mod vad_engine;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
