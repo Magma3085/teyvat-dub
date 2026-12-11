@@ -21,6 +21,17 @@
 4. 在静态预览上按住鼠标拖动框选字幕区域（覆盖完整对白）。调整窗口大小或比例后，点「刷新预览」再重新框选。
 5. 点击「开始播放」。播放器约每 350 ms 识别一次，连续两帧命中同一句后播放本地 MP3；同句停留不重复，新句确认自动打断上一句，连续三帧缺失自动停止并重置。
 
+## 可选 OCR 模型与日志目录
+
+应用在**启动目录**（macOS 为 `提瓦特伴音.app` 所在目录，Windows 为 `提瓦特伴音.exe` 所在目录）下自动创建两个文件夹：
+
+- `models/`：存放通过界面「选择 / 下载模型…」按需下载的 PaddleOCR ONNX 模型与 `ocr-config.json` 配置。
+  - **系统原生 OCR**（内置，0 MB）：Apple Vision / Windows.Media.Ocr，免下载开箱即用。
+  - **PP-OCRv5 Mobile**（推荐，约 20.5 MB）：18,383 大字表，对复杂亮背景、发光描边与原神专有名词识别率最高。
+  - **PP-OCRv6 Tiny**（超轻极速，约 6.1 MB）：6,904 字表，体积最小、CPU 推理极快，适合轻薄本。
+  - **PP-OCRv4 Mobile**（经典均衡，约 15.0 MB）：6,623 常用字表，识别稳健、资源适中。
+- `logs/`：按日期写入运行日志 `teyvat-dub-YYYY-MM-DD.log`（自动保留最近 14 天），界面内可直接「查看运行日志」或「打开日志目录」。
+
 ## 本地构建
 
 需要已安装 Rust 稳定版工具链（[rustup](https://rustup.rs/)）。
@@ -75,8 +86,9 @@ BIN="dist/提瓦特伴音.app/Contents/MacOS/teyvat-dub"
 # 校验提取包并报告有效条目数
 "$BIN" --inspect-pack "/path/to/pack-root"
 
-# 对本地图片执行离线 OCR 与字幕匹配（命中时 stdout 仅输出相对路径）
+# 对本地图片执行离线 OCR 与字幕匹配（可选 --model 指定已下载的 ONNX 模型）
 "$BIN" --probe-image "/path/to/pack-root" "/path/to/subtitle.png"
+"$BIN" --probe-image "/path/to/pack-root" "/path/to/subtitle.png" --model pp-ocrv5-mobile
 ```
 
 ## 源码结构
@@ -88,7 +100,10 @@ native/             macOS ScreenCaptureKit + Vision 轻量桥接（macos_bridge.
 src/core/           100% 跨平台核心：规范化、包校验、匹配器、字幕剥离、门控、裁剪几何、OCR 行合并
 src/platform/       双端原生适配：macos.rs / windows.rs
 src/audio.rs        跨平台本地 MP3 播放与打断（rodio）
-src/app.rs          纯 Rust egui 原生 GPU 界面与 350ms 后台轮询
+src/app.rs          纯 Rust egui 原生 GPU 界面、模型下载管理与后台轮询
+src/app_paths.rs    启动目录解析（models/ 与 logs/）与系统目录打开
+src/logger.rs       启动目录按日滚动文件日志与内存最近日志缓存
+src/ocr_engine.rs   可选 PaddleOCR 模型清单、SHA-256 流式下载与纯 Rust 推理引擎
 src/cli.rs          CLI 子命令与内置回归测试套件
 build.sh            macOS 编译、打包与 ad-hoc 签名
 build-windows.ps1   Windows 单文件 .exe 构建脚本

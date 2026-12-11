@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::{self, Color32, ColorImage, Pos2, Rect, Rounding, Stroke, TextureHandle, TextureOptions, Vec2};
 
+use crate::app_paths;
 use crate::audio::VoiceAudioPlayer;
 use crate::core::crop_geometry::{self, NormalizedRect, RectF, SubtitlePreset};
 use crate::core::image_preprocess;
@@ -13,7 +14,10 @@ use crate::core::pack_loader;
 use crate::core::pack_model::VoicePack;
 use crate::core::subtitle_extractor::{self, SubtitleMatchKind, SubtitleResolution};
 use crate::core::voice_gate::{VoiceGate, VoiceGateAction};
+use crate::logger::{self, LogLevel};
+use crate::ocr_engine::{self, DownloadProgress, OcrModelId, ALL_MODELS};
 use crate::platform::{self, CapturedImage, ShareableWindow};
+use pure_onnx_ocr::OcrEngine;
 
 const CAPTURE_INTERVAL: Duration = Duration::from_millis(150);
 const RUNTIME_MISS_LIMIT: usize = 6; // ~900 ms at 150 ms interval
@@ -67,10 +71,21 @@ struct SharedState {
     cursor_order: Option<u32>,
     auto_advance_space: bool,
     permission_needed: bool,
+
+    selected_ocr_model: OcrModelId,
+    show_model_manager: bool,
+    show_log_viewer: bool,
+    active_download: Option<DownloadProgress>,
+    model_notice: Option<(String, StatusKind)>,
 }
 
 impl Default for SharedState {
     fn default() -> Self {
+        let initial_model = ocr_engine::load_saved_selection(ocr_engine::default_models_dir());
+        logger::info(
+            "ocr",
+            format!("启动默认 OCR 引擎：{}", initial_model.spec().name),
+        );
         Self {
             pack: None,
             pack_path: String::new(),
@@ -97,6 +112,12 @@ impl Default for SharedState {
             cursor_order: None,
             auto_advance_space: false,
             permission_needed: false,
+
+            selected_ocr_model: initial_model,
+            show_model_manager: false,
+            show_log_viewer: false,
+            active_download: None,
+            model_notice: None,
         }
     }
 }
@@ -177,6 +198,7 @@ struct WorkshopApp {
     preview_refresh_requested: Arc<AtomicBool>,
     auto_advance_enabled: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    download_cancel: Arc<AtomicBool>,
 
     preview_texture: Option<TextureHandle>,
     drag_start: Option<Pos2>,
@@ -195,9 +217,166 @@ impl WorkshopApp {
             preview_refresh_requested: Arc::new(AtomicBool::new(false)),
             auto_advance_enabled: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            download_cancel: Arc::new(AtomicBool::new(false)),
             preview_texture: None,
             drag_start: None,
             drag_current: None,
+        }
+    }
+
+    fn select_ocr_model(&mut self, id: OcrModelId) {
+        let models_dir = ocr_engine::default_models_dir();
+        if !ocr_engine::is_model_installed(models_dir, id) {
+            let mut s = self.shared.lock().unwrap();
+            s.model_notice = Some((
+                format!("模型 {} 尚未下载，请先点击下载。", id.spec().name),
+                StatusKind::Warning,
+            ));
+            return;
+        }
+        let was_running = self.shared.lock().unwrap().is_running;
+        if was_running {
+            self.stop_with_reason(Some("已停止：OCR 识别引擎已切换"), StatusKind::Idle);
+        }
+        ocr_engine::save_selection(models_dir, id);
+        logger::info("ocr", format!("用户切换 OCR 识别引擎为：{}", id.spec().name));
+        let mut s = self.shared.lock().unwrap();
+        s.selected_ocr_model = id;
+        s.model_notice = Some((
+            format!("已切换为「{}」，点击“开始播放”即生效。", id.spec().name),
+            StatusKind::Playing,
+        ));
+    }
+
+    fn start_model_download(&mut self, id: OcrModelId) {
+        if !id.is_external() {
+            return;
+        }
+        {
+            let mut s = self.shared.lock().unwrap();
+            if s.active_download.is_some() {
+                s.model_notice = Some((
+                    "当前已有模型正在下载中，请等待完成或先取消。".to_string(),
+                    StatusKind::Warning,
+                ));
+                return;
+            }
+            let spec = id.spec();
+            s.active_download = Some(DownloadProgress {
+                model_id: id,
+                file_index: 1,
+                file_count: spec.files.len(),
+                current_file_label: "正在连接下载源…".to_string(),
+                downloaded_bytes: 0,
+                total_bytes: spec.total_bytes(),
+            });
+            s.model_notice = Some((
+                format!("正在下载 {}（{}）…", spec.name, spec.size_label),
+                StatusKind::Working,
+            ));
+        }
+
+        self.download_cancel.store(false, Ordering::SeqCst);
+        let cancel = Arc::clone(&self.download_cancel);
+        let shared = Arc::clone(&self.shared);
+        let ctx = self.ctx.clone();
+        let models_dir = ocr_engine::default_models_dir().to_path_buf();
+
+        thread::spawn(move || {
+            let shared_prog = Arc::clone(&shared);
+            let ctx_prog = ctx.clone();
+            let result = ocr_engine::download_model(&models_dir, id, &cancel, move |progress| {
+                if let Ok(mut s) = shared_prog.lock() {
+                    s.active_download = Some(progress);
+                }
+                ctx_prog.request_repaint();
+            });
+
+            let mut s = shared.lock().unwrap();
+            s.active_download = None;
+            match result {
+                Ok(()) => {
+                    if !s.is_running {
+                        s.selected_ocr_model = id;
+                        ocr_engine::save_selection(&models_dir, id);
+                        s.model_notice = Some((
+                            format!(
+                                "「{}」下载并校验完成，已自动切换为当前 OCR 引擎。",
+                                id.spec().name
+                            ),
+                            StatusKind::Playing,
+                        ));
+                    } else {
+                        s.model_notice = Some((
+                            format!(
+                                "「{}」下载并校验完成，停止播放后可立即切换使用。",
+                                id.spec().name
+                            ),
+                            StatusKind::Playing,
+                        ));
+                    }
+                }
+                Err(err) => {
+                    let kind = if err.contains("取消") {
+                        StatusKind::Warning
+                    } else {
+                        StatusKind::Error
+                    };
+                    s.model_notice = Some((err, kind));
+                }
+            }
+            ctx.request_repaint();
+        });
+    }
+
+    fn cancel_model_download(&mut self) {
+        self.download_cancel.store(true, Ordering::SeqCst);
+        let mut s = self.shared.lock().unwrap();
+        s.model_notice = Some(("正在取消下载…".to_string(), StatusKind::Warning));
+    }
+
+    fn delete_ocr_model(&mut self, id: OcrModelId) {
+        let models_dir = ocr_engine::default_models_dir();
+        let deleting_active = self.shared.lock().unwrap().selected_ocr_model == id;
+        if deleting_active {
+            self.stop_with_reason(Some("已停止：当前 OCR 模型已删除"), StatusKind::Idle);
+        }
+        match ocr_engine::delete_model(models_dir, id) {
+            Ok(()) => {
+                let mut s = self.shared.lock().unwrap();
+                if s.selected_ocr_model == id {
+                    s.selected_ocr_model = OcrModelId::SystemNative;
+                    ocr_engine::save_selection(models_dir, OcrModelId::SystemNative);
+                }
+                s.model_notice = Some((
+                    format!("已删除本地模型「{}」。", id.spec().name),
+                    StatusKind::Idle,
+                ));
+            }
+            Err(err) => {
+                logger::error("ocr", &err);
+                let mut s = self.shared.lock().unwrap();
+                s.model_notice = Some((err, StatusKind::Error));
+            }
+        }
+    }
+
+    fn open_models_folder(&mut self) {
+        let dir = ocr_engine::default_models_dir();
+        if let Err(err) = app_paths::open_directory(dir) {
+            logger::error("paths", &err);
+            let mut s = self.shared.lock().unwrap();
+            s.model_notice = Some((err, StatusKind::Error));
+        }
+    }
+
+    fn open_logs_folder(&mut self) {
+        let dir = &app_paths::get().logs_dir;
+        if let Err(err) = app_paths::open_directory(dir) {
+            logger::error("paths", &err);
+            let mut s = self.shared.lock().unwrap();
+            s.status_text = err;
+            s.status_kind = StatusKind::Error;
         }
     }
 
@@ -236,6 +415,15 @@ impl WorkshopApp {
                 Ok(loaded) => {
                     let count = loaded.entries.len();
                     let sigs = loaded.signature_count();
+                    logger::info(
+                        "pack",
+                        format!(
+                            "提取包加载成功：{}（{} 条目 / {} 签名）",
+                            folder.display(),
+                            count,
+                            sigs
+                        ),
+                    );
                     s.pack = Some(Arc::new(loaded));
                     s.package_status = format!("已加载 {count} 个条目 / {sigs} 个签名");
                     if s.selected_window.is_none() {
@@ -248,6 +436,10 @@ impl WorkshopApp {
                     s.status_kind = StatusKind::Idle;
                 }
                 Err(err) => {
+                    logger::error(
+                        "pack",
+                        format!("提取包校验失败（{}）：{err}", folder.display()),
+                    );
                     s.pack = None;
                     s.package_status = err.to_string();
                     s.status_text = err.to_string();
@@ -329,6 +521,17 @@ impl WorkshopApp {
 
     fn select_window(&mut self, window: ShareableWindow) {
         self.stop_with_reason(Some("已停止：已切换游戏窗口"), StatusKind::Idle);
+        logger::info(
+            "window",
+            format!(
+                "已选择目标窗口：{} · {} ({}x{}, id={})",
+                window.app_name,
+                window.display_title(),
+                window.width,
+                window.height,
+                window.id
+            ),
+        );
         self.preview_texture = None;
         self.drag_start = None;
         self.drag_current = None;
@@ -456,7 +659,7 @@ impl WorkshopApp {
     }
 
     fn start(&mut self) {
-        let (pack, window_id, selection) = {
+        let (pack, window_id, selection, ocr_model) = {
             let mut s = self.shared.lock().unwrap();
             if s.is_running {
                 return;
@@ -489,16 +692,32 @@ impl WorkshopApp {
                 s.status_kind = StatusKind::Warning;
                 return;
             }
+            let model = s.selected_ocr_model;
             s.is_running = true;
             s.permission_needed = false;
             s.last_matched_file.clear();
             s.last_ocr_text.clear();
             s.cursor_order = None;
-            s.status_text =
-                "正在运行：每 150 ms 识别字幕，精确命中秒播，局部进度优先容错。".to_string();
+            s.status_text = if model.is_external() {
+                format!("正在加载 OCR 模型「{}」…", model.spec().name)
+            } else {
+                "正在运行：每 150 ms 识别字幕，精确命中秒播，局部进度优先容错。".to_string()
+            };
             s.status_kind = StatusKind::Working;
-            (pack, win_id, sel)
+            (pack, win_id, sel, model)
         };
+
+        logger::info(
+            "player",
+            format!(
+                "开始监听播放：window_id={window_id}, ocr={}, selection=({:.3},{:.3},{:.3},{:.3})",
+                ocr_model.as_str(),
+                selection.x,
+                selection.y,
+                selection.width,
+                selection.height
+            ),
+        );
 
         self.stop_flag.store(false, Ordering::SeqCst);
         self.preview_refresh_requested.store(false, Ordering::SeqCst);
@@ -518,6 +737,7 @@ impl WorkshopApp {
                 pack,
                 window_id,
                 selection,
+                ocr_model,
                 shared,
                 run_gen,
                 cursor_reset,
@@ -554,6 +774,10 @@ impl WorkshopApp {
         s.is_running = false;
         if was_running {
             s.is_preview_loading = false;
+            logger::info(
+                "player",
+                format!("停止监听播放：{}", reason.unwrap_or("无附加原因")),
+            );
         }
         s.last_matched_file.clear();
         s.cursor_order = None;
@@ -597,6 +821,7 @@ fn run_capture_loop(
     pack: Arc<VoicePack>,
     window_id: u64,
     selection: NormalizedRect,
+    ocr_model: OcrModelId,
     shared: Arc<Mutex<SharedState>>,
     run_gen: Arc<AtomicU64>,
     cursor_reset: Arc<AtomicU64>,
@@ -622,6 +847,7 @@ fn run_capture_loop(
         if run_gen.load(Ordering::SeqCst) != token {
             return;
         }
+        logger::error("player", &msg);
         let mut s = shared.lock().unwrap();
         s.is_running = false;
         s.is_preview_loading = false;
@@ -633,6 +859,47 @@ fn run_capture_loop(
         s.status_text = msg;
         s.status_kind = StatusKind::Error;
         ctx.request_repaint();
+    };
+
+    let onnx_engine: Option<Arc<OcrEngine>> = if ocr_model.is_external() {
+        match ocr_engine::load_onnx_engine(ocr_engine::default_models_dir(), ocr_model) {
+            Ok(engine) => {
+                if !is_active() {
+                    return;
+                }
+                {
+                    let mut s = shared.lock().unwrap();
+                    s.status_text = format!(
+                        "正在运行（{}）：每 150 ms 识别字幕，精确命中秒播。",
+                        ocr_model.spec().name
+                    );
+                    s.status_kind = StatusKind::Working;
+                }
+                ctx.request_repaint();
+                Some(engine)
+            }
+            Err(err) => {
+                logger::warn(
+                    "ocr",
+                    format!(
+                        "加载 {} 失败，自动回退到系统原生 OCR：{err}",
+                        ocr_model.spec().name
+                    ),
+                );
+                if is_active() {
+                    let mut s = shared.lock().unwrap();
+                    s.status_text = format!(
+                        "模型 {} 加载失败，已回退系统原生 OCR：{err}",
+                        ocr_model.spec().name
+                    );
+                    s.status_kind = StatusKind::Warning;
+                    ctx.request_repaint();
+                }
+                None
+            }
+        }
+    } else {
+        None
     };
 
     let mut session = match platform::WindowCaptureSession::open(window_id) {
@@ -651,6 +918,7 @@ fn run_capture_loop(
 
     let mut last_frame_hash: Option<(u32, u32, u64)> = None;
     let mut last_resolution: Option<(String, bool, SubtitleResolution)> = None;
+    let mut last_logged_ocr = String::new();
     let mut preview_unchanged_retries: u8 = 0;
 
     while is_active() {
@@ -768,7 +1036,9 @@ fn run_capture_loop(
                         continue;
                     }
                 } else {
-                    let recognized = recognize_with_white_enhancement(
+                    let ocr_start = Instant::now();
+                    let recognized = recognize_frame_with_engine(
+                        onnx_engine.as_deref(),
                         &cropped.rgba,
                         cropped.width,
                         cropped.height,
@@ -776,12 +1046,14 @@ fn run_capture_loop(
                         &pack,
                         cursor,
                     );
+                    let ocr_ms = ocr_start.elapsed().as_millis();
                     let (ocr_preview, has_text, resolution) = match recognized {
                         Ok(res) => res,
                         Err(err) => {
                             if !is_active() {
                                 break;
                             }
+                            logger::warn("ocr", format!("单帧识别失败 ({ocr_ms} ms)：{err}"));
                             last_frame_hash = None;
                             last_resolution = None;
                             let action = gate.consume(None);
@@ -806,6 +1078,28 @@ fn run_capture_loop(
                     };
                     if !is_active() {
                         break;
+                    }
+                    if has_text && ocr_preview != last_logged_ocr {
+                        last_logged_ocr = ocr_preview.clone();
+                        let res_tag = match &resolution {
+                            SubtitleResolution::Matched(m) => format!("命中({})", m.entry_id),
+                            SubtitleResolution::Ambiguous(_) => "歧义".to_string(),
+                            SubtitleResolution::NoMatch => "未匹配".to_string(),
+                        };
+                        logger::info(
+                            "ocr",
+                            format!(
+                                "[{} | {}ms | {}] {}",
+                                if onnx_engine.is_some() {
+                                    ocr_model.as_str()
+                                } else {
+                                    "system-native"
+                                },
+                                ocr_ms,
+                                res_tag,
+                                ocr_preview
+                            ),
+                        );
                     }
                     last_frame_hash = Some(frame_sig);
                     last_resolution = Some((ocr_preview.clone(), has_text, resolution.clone()));
@@ -956,6 +1250,13 @@ fn run_capture_loop(
                             (SubtitleMatchKind::Fuzzy, true) => "局部窗口容错匹配",
                             (SubtitleMatchKind::Fuzzy, false) => "全量容错匹配",
                         };
+                        logger::info(
+                            "audio",
+                            format!(
+                                "播放语音：{} ({kind}, order={:?})",
+                                entry.file, entry.order
+                            ),
+                        );
                         let msg = format!("{kind}，正在播放：{}", entry.file);
                         let mut s = shared.lock().unwrap();
                         let mut changed = update_ui(
@@ -1103,10 +1404,17 @@ fn run_capture_loop(
     audio.stop();
 }
 
-/// Runs OCR first on the white-on-scene enhanced (black-on-white 2x padded)
-/// bitmap for maximum accuracy on bright game backgrounds, and falls back to
-/// the original cropped image when enhanced OCR does not yield a match.
-fn recognize_with_white_enhancement(
+/// Runs OCR using either the active downloaded PaddleOCR ONNX model or the
+/// system native OCR engine.
+///
+/// - For PaddleOCR ONNX models: tries the original color cropped image FIRST
+///   (since DBNet/SVTR natively handles dark subtitle outlines and gold speaker
+///   names even on bright snowy/sky backgrounds), falling back to white-subtitle
+///   enhancement only when no match was found.
+/// - For System Native OCR (Vision / Windows.Media.Ocr): tries white-subtitle
+///   enhancement first and falls back to the original cropped image.
+fn recognize_frame_with_engine(
+    onnx_engine: Option<&OcrEngine>,
     pixels: &[u8],
     width: u32,
     height: u32,
@@ -1114,6 +1422,48 @@ fn recognize_with_white_enhancement(
     pack: &VoicePack,
     cursor: Option<u32>,
 ) -> Result<(String, bool, SubtitleResolution), String> {
+    if let Some(engine) = onnx_engine {
+        let raw_lines = ocr_engine::recognize_with_onnx(engine, pixels, width, height, is_bgra)?;
+        let raw_collected: Vec<String> = raw_lines.into_iter().map(|l| l.text).collect();
+        let raw_texts = subtitle_extractor::sanitize_ocr_lines(&raw_collected);
+        let raw_has_text = !raw_texts.is_empty();
+        let raw_preview = if !raw_has_text {
+            "（未识别到文字）".to_string()
+        } else {
+            raw_texts.join(" / ")
+        };
+        let raw_res = subtitle_extractor::resolve_subtitle_with_cursor(&raw_texts, pack, cursor);
+        if matches!(raw_res, SubtitleResolution::Matched(_)) {
+            return Ok((raw_preview, raw_has_text, raw_res));
+        }
+
+        // Fallback to white-text enhanced bitmap when raw color image failed to match.
+        if let Some((enh_pixels, enh_w, enh_h)) =
+            image_preprocess::enhance_white_subtitle(pixels, width, height, is_bgra)
+        {
+            if let Ok(lines) =
+                ocr_engine::recognize_with_onnx(engine, &enh_pixels, enh_w, enh_h, is_bgra)
+            {
+                let enh_collected: Vec<String> = lines.into_iter().map(|l| l.text).collect();
+                let enh_texts = subtitle_extractor::sanitize_ocr_lines(&enh_collected);
+                let enh_has_text = !enh_texts.is_empty();
+                let enh_preview = if !enh_has_text {
+                    "（未识别到文字）".to_string()
+                } else {
+                    enh_texts.join(" / ")
+                };
+                let enh_res =
+                    subtitle_extractor::resolve_subtitle_with_cursor(&enh_texts, pack, cursor);
+                if matches!(enh_res, SubtitleResolution::Matched(_)) || (!raw_has_text && enh_has_text)
+                {
+                    return Ok((enh_preview, enh_has_text, enh_res));
+                }
+            }
+        }
+
+        return Ok((raw_preview, raw_has_text, raw_res));
+    }
+
     let mut enhanced_fallback: Option<(String, bool, SubtitleResolution)> = None;
 
     if let Some((enh_pixels, enh_w, enh_h)) =
@@ -1212,10 +1562,25 @@ impl eframe::App for WorkshopApp {
                 cursor_order: s.cursor_order,
                 auto_advance_space: s.auto_advance_space,
                 permission_needed: s.permission_needed,
+                selected_ocr_model: s.selected_ocr_model,
+                show_model_manager: s.show_model_manager,
+                show_log_viewer: s.show_log_viewer,
+                active_download: s.active_download.clone(),
+                model_notice: s.model_notice.clone(),
             }
         };
 
         let mut want_choose_pack = false;
+        let mut want_open_model_manager = false;
+        let mut want_close_model_manager = false;
+        let mut want_open_models_dir = false;
+        let mut want_open_log_viewer = false;
+        let mut want_close_log_viewer = false;
+        let mut want_open_logs_dir = false;
+        let mut want_select_model: Option<OcrModelId> = None;
+        let mut want_download_model: Option<OcrModelId> = None;
+        let mut want_cancel_download = false;
+        let mut want_delete_model: Option<OcrModelId> = None;
         let mut want_refresh_windows = false;
         let mut want_request_perm = false;
         let mut want_open_settings = false;
@@ -1303,10 +1668,65 @@ impl eframe::App for WorkshopApp {
                     }
                 });
 
-                // 2. Window card
+                // 2. OCR engine & model download card
+                section_card(ui, |ui| {
+                    let active_spec = snapshot.selected_ocr_model.spec();
+                    ui.horizontal(|ui| {
+                        ui.strong("2. OCR 识别引擎");
+                        ui.colored_label(
+                            if snapshot.selected_ocr_model.is_external() {
+                                Color32::from_rgb(46, 174, 96)
+                            } else {
+                                Color32::from_rgb(56, 132, 244)
+                            },
+                            format!("{}（{}）", active_spec.name, active_spec.badge),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("选择 / 下载模型…").clicked() {
+                                want_open_model_manager = true;
+                            }
+                            if ui.button("打开模型目录").clicked() {
+                                want_open_models_dir = true;
+                            }
+                        });
+                    });
+                    ui.small(egui::RichText::new(active_spec.summary).weak());
+                    if let Some(dl) = &snapshot.active_download {
+                        let spec = dl.model_id.spec();
+                        let pct = (dl.fraction() * 100.0).round() as u32;
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.small(format!(
+                                "正在下载 {}（{}/{}）：{} — {:.1} / {:.1} MB ({pct}%)",
+                                spec.name,
+                                dl.file_index,
+                                dl.file_count,
+                                dl.current_file_label,
+                                dl.downloaded_bytes as f64 / (1024.0 * 1024.0),
+                                dl.total_bytes as f64 / (1024.0 * 1024.0),
+                            ));
+                            if ui.small_button("取消").clicked() {
+                                want_cancel_download = true;
+                            }
+                        });
+                        ui.add(egui::ProgressBar::new(dl.fraction()).show_percentage());
+                    } else if let Some((msg, kind)) = &snapshot.model_notice {
+                        ui.small(egui::RichText::new(msg).color(kind.color()));
+                    }
+                    ui.small(
+                        egui::RichText::new(format!(
+                            "模型存放目录：{}",
+                            ocr_engine::default_models_dir().display()
+                        ))
+                        .monospace()
+                        .weak(),
+                    );
+                });
+
+                // 3. Window card
                 section_card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong("2. 游戏 / 浏览器窗口");
+                        ui.strong("3. 游戏 / 浏览器窗口");
                         if snapshot.is_fetching_windows {
                             ui.spinner();
                         }
@@ -1369,10 +1789,10 @@ impl eframe::App for WorkshopApp {
                     });
                 });
 
-                // 3. Preview & selection card
+                // 4. Preview & selection card
                 section_card(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.strong("3. 字幕区域（已自动定位，可免框选）");
+                        ui.strong("4. 字幕区域（已自动定位，可免框选）");
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.small(
                                 egui::RichText::new(snapshot.selection_summary())
@@ -1645,6 +2065,23 @@ impl eframe::App for WorkshopApp {
                             .weak(),
                         );
                     });
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        let log_path = logger::log_file_path();
+                        ui.small(
+                            egui::RichText::new(format!("日志文件：{}", log_path.display()))
+                                .monospace()
+                                .weak(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("打开日志目录").clicked() {
+                                want_open_logs_dir = true;
+                            }
+                            if ui.small_button("查看运行日志").clicked() {
+                                want_open_log_viewer = true;
+                            }
+                        });
+                    });
                 });
             });
         });
@@ -1743,9 +2180,280 @@ impl eframe::App for WorkshopApp {
             }
         }
 
+        // OCR model manager modal
+        if snapshot.show_model_manager {
+            let mut open = true;
+            let models_dir = ocr_engine::default_models_dir();
+            egui::Window::new("选择 / 下载 OCR 模型")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([660.0, 540.0])
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.weak("下载的模型保存在启动目录的 models 文件夹下，纯本地 CPU 离线推理，不占用显卡。");
+                    });
+                    ui.horizontal(|ui| {
+                        ui.small(
+                            egui::RichText::new(format!("模型目录：{}", models_dir.display()))
+                                .monospace()
+                                .weak(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("打开目录").clicked() {
+                                want_open_models_dir = true;
+                            }
+                        });
+                    });
+                    if let Some((msg, kind)) = &snapshot.model_notice {
+                        ui.add_space(4.0);
+                        ui.colored_label(kind.color(), msg);
+                    }
+                    ui.separator();
+
+                    egui::ScrollArea::vertical()
+                        .max_height(400.0)
+                        .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 10.0);
+                            for spec in ALL_MODELS {
+                                let installed = ocr_engine::is_model_installed(models_dir, spec.id);
+                                let is_active = snapshot.selected_ocr_model == spec.id;
+                                let is_downloading_this = snapshot
+                                    .active_download
+                                    .as_ref()
+                                    .map(|d| d.model_id == spec.id)
+                                    .unwrap_or(false);
+                                let any_downloading = snapshot.active_download.is_some();
+
+                                let frame = egui::Frame::group(ui.style())
+                                    .rounding(Rounding::same(8.0))
+                                    .inner_margin(egui::Margin::same(10.0))
+                                    .stroke(if is_active {
+                                        Stroke::new(1.5_f32, Color32::from_rgb(46, 174, 96))
+                                    } else {
+                                        ui.visuals().widgets.noninteractive.bg_stroke
+                                    });
+
+                                frame.show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.strong(spec.name);
+                                        ui.colored_label(
+                                            if spec.id == OcrModelId::PpOcrV5Mobile {
+                                                Color32::from_rgb(46, 174, 96)
+                                            } else {
+                                                Color32::from_rgb(56, 132, 244)
+                                            },
+                                            format!("[{}]", spec.badge),
+                                        );
+                                        ui.small(
+                                            egui::RichText::new(spec.size_label)
+                                                .monospace()
+                                                .weak(),
+                                        );
+
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if is_downloading_this {
+                                                    if ui.button("取消下载").clicked() {
+                                                        want_cancel_download = true;
+                                                    }
+                                                } else if is_active {
+                                                    ui.colored_label(
+                                                        Color32::from_rgb(46, 174, 96),
+                                                        "✓ 当前使用中",
+                                                    );
+                                                    if spec.id.is_external()
+                                                        && ui
+                                                            .add_enabled(
+                                                                !any_downloading,
+                                                                egui::Button::new("删除"),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        want_delete_model = Some(spec.id);
+                                                    }
+                                                } else if installed {
+                                                    if ui.button("切换使用").clicked() {
+                                                        want_select_model = Some(spec.id);
+                                                    }
+                                                    if spec.id.is_external()
+                                                        && ui
+                                                            .add_enabled(
+                                                                !any_downloading,
+                                                                egui::Button::new("删除"),
+                                                            )
+                                                            .clicked()
+                                                    {
+                                                        want_delete_model = Some(spec.id);
+                                                    }
+                                                } else if ui
+                                                    .add_enabled(
+                                                        !any_downloading,
+                                                        egui::Button::new("下载模型"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    want_download_model = Some(spec.id);
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.label(spec.summary);
+                                    ui.small(egui::RichText::new(spec.detail).weak());
+                                    ui.small(
+                                        egui::RichText::new(format!("资源占用：{}", spec.resource_note))
+                                            .monospace()
+                                            .weak(),
+                                    );
+
+                                    if is_downloading_this {
+                                        if let Some(dl) = &snapshot.active_download {
+                                            ui.add_space(4.0);
+                                            ui.small(format!(
+                                                "({}/{}) {} — {:.1} / {:.1} MB",
+                                                dl.file_index,
+                                                dl.file_count,
+                                                dl.current_file_label,
+                                                dl.downloaded_bytes as f64 / (1024.0 * 1024.0),
+                                                dl.total_bytes as f64 / (1024.0 * 1024.0),
+                                            ));
+                                            ui.add(
+                                                egui::ProgressBar::new(dl.fraction())
+                                                    .show_percentage(),
+                                            );
+                                        }
+                                    }
+                                });
+                            }
+                        });
+
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        ui.small(
+                            egui::RichText::new(
+                                "模型来源：ModelScope RapidAI/RapidOCR 官方 ONNX 权重（自动 SHA-256 校验）",
+                            )
+                            .weak(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("关闭").clicked() {
+                                want_close_model_manager = true;
+                            }
+                        });
+                    });
+                });
+            if !open {
+                want_close_model_manager = true;
+            }
+        }
+
+        // Log viewer modal
+        if snapshot.show_log_viewer {
+            let mut open = true;
+            let entries = logger::recent_entries();
+            let log_path = logger::log_file_path();
+            egui::Window::new("运行日志")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(true)
+                .default_size([680.0, 440.0])
+                .anchor(egui::Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.small(
+                            egui::RichText::new(format!("文件：{}", log_path.display()))
+                                .monospace()
+                                .weak(),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("打开日志目录").clicked() {
+                                want_open_logs_dir = true;
+                            }
+                            if ui.small_button("复制全部").clicked() {
+                                let all_text = entries
+                                    .iter()
+                                    .map(|e| e.format_line())
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                ctx.copy_text(all_text);
+                            }
+                        });
+                    });
+                    ui.separator();
+
+                    egui::ScrollArea::both()
+                        .max_height(340.0)
+                        .stick_to_bottom(true)
+                        .show(ui, |ui| {
+                            if entries.is_empty() {
+                                ui.weak("暂无日志记录。");
+                            } else {
+                                for entry in &entries {
+                                    let color = match entry.level {
+                                        LogLevel::Error => Color32::from_rgb(220, 68, 68),
+                                        LogLevel::Warn => Color32::from_rgb(230, 148, 36),
+                                        LogLevel::Info => ui.visuals().text_color(),
+                                        LogLevel::Debug => Color32::from_rgb(130, 138, 148),
+                                    };
+                                    ui.label(
+                                        egui::RichText::new(entry.format_line())
+                                            .monospace()
+                                            .size(11.5)
+                                            .color(color),
+                                    );
+                                }
+                            }
+                        });
+
+                    ui.separator();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("关闭").clicked() {
+                            want_close_log_viewer = true;
+                        }
+                    });
+                });
+            if !open {
+                want_close_log_viewer = true;
+            }
+        }
+
         // Dispatch UI actions
         if close_picker {
             self.shared.lock().unwrap().show_window_picker = false;
+        }
+        if want_open_model_manager {
+            self.shared.lock().unwrap().show_model_manager = true;
+        }
+        if want_close_model_manager {
+            self.shared.lock().unwrap().show_model_manager = false;
+        }
+        if want_open_log_viewer {
+            self.shared.lock().unwrap().show_log_viewer = true;
+        }
+        if want_close_log_viewer {
+            self.shared.lock().unwrap().show_log_viewer = false;
+        }
+        if want_open_models_dir {
+            self.open_models_folder();
+        }
+        if want_open_logs_dir {
+            self.open_logs_folder();
+        }
+        if let Some(id) = want_select_model {
+            self.select_ocr_model(id);
+        }
+        if let Some(id) = want_download_model {
+            self.start_model_download(id);
+        }
+        if want_cancel_download {
+            self.cancel_model_download();
+        }
+        if let Some(id) = want_delete_model {
+            self.delete_ocr_model(id);
         }
         if want_choose_pack {
             self.choose_package();
@@ -1828,6 +2536,11 @@ struct UiSnapshot {
     cursor_order: Option<u32>,
     auto_advance_space: bool,
     permission_needed: bool,
+    selected_ocr_model: OcrModelId,
+    show_model_manager: bool,
+    show_log_viewer: bool,
+    active_download: Option<DownloadProgress>,
+    model_notice: Option<(String, StatusKind)>,
 }
 
 impl UiSnapshot {

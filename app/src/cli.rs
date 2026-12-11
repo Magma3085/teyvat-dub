@@ -4,6 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::app_paths;
 use crate::core::crop_geometry::{self, NormalizedRect, PixelRect, RectF, SubtitlePreset};
 use crate::core::ocr_grouping::{group_ocr_lines, OcrBox, OcrRawItem};
 use crate::core::pack_loader;
@@ -15,6 +16,8 @@ use crate::core::subtitle_extractor::{
 };
 use crate::core::text_normalizer;
 use crate::core::voice_gate::{VoiceGate, VoiceGateAction};
+use crate::logger;
+use crate::ocr_engine::{self, OcrModelId, ALL_MODELS};
 use crate::platform;
 
 /// Returns Some(exit_code) when CLI mode handled the invocation, or None to launch GUI.
@@ -69,10 +72,23 @@ fn inspect_pack(args: &[String]) -> i32 {
 }
 
 fn probe_image(args: &[String]) -> i32 {
-    if args.len() != 4 {
-        eprintln!("用法：--probe-image <pack-root> <image-path>");
+    let model_id = if args.len() == 4 {
+        OcrModelId::SystemNative
+    } else if args.len() == 6 && args[4] == "--model" {
+        match OcrModelId::from_str(&args[5]) {
+            Some(id) => id,
+            None => {
+                eprintln!(
+                    "未知 OCR 模型：{}（可选：system-native / pp-ocrv5-mobile / pp-ocrv6-tiny / pp-ocrv4-mobile）",
+                    args[5]
+                );
+                return 2;
+            }
+        }
+    } else {
+        eprintln!("用法：--probe-image <pack-root> <image-path> [--model <model-id>]");
         return 2;
-    }
+    };
     let pack = match pack_loader::load_voice_pack(Path::new(&args[2])) {
         Ok(p) => p,
         Err(err) => {
@@ -92,11 +108,29 @@ fn probe_image(args: &[String]) -> i32 {
     let rgba = dyn_img.to_rgba8();
     let (width, height) = rgba.dimensions();
 
-    let lines = match platform::recognize_rgba(rgba.as_raw(), width, height, 1) {
-        Ok(l) => l,
-        Err(err) => {
-            eprintln!("文字识别失败：{err}");
-            return 3;
+    let lines = if model_id.is_external() {
+        let engine = match ocr_engine::load_onnx_engine(ocr_engine::default_models_dir(), model_id)
+        {
+            Ok(e) => e,
+            Err(err) => {
+                eprintln!("加载模型失败：{err}");
+                return 3;
+            }
+        };
+        match ocr_engine::recognize_with_onnx(&engine, rgba.as_raw(), width, height, false) {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("文字识别失败：{err}");
+                return 3;
+            }
+        }
+    } else {
+        match platform::recognize_rgba(rgba.as_raw(), width, height, 1) {
+            Ok(l) => l,
+            Err(err) => {
+                eprintln!("文字识别失败：{err}");
+                return 3;
+            }
         }
     };
     let texts: Vec<String> = lines
@@ -137,7 +171,7 @@ fn print_usage(to_stderr: bool) {
   teyvat-dub                         启动图形界面
   teyvat-dub --self-test             运行内置回归测试
   teyvat-dub --inspect-pack <目录>   校验提取包并输出有效条目数
-  teyvat-dub --probe-image <目录> <图片>  对图片执行离线 OCR 并输出匹配的相对路径";
+  teyvat-dub --probe-image <目录> <图片> [--model <id>]  对图片执行离线 OCR 并输出匹配的相对路径";
     if to_stderr {
         eprintln!("{usage}");
     } else {
@@ -214,6 +248,7 @@ pub fn run_self_test() -> bool {
     test_geometry(&mut ctx);
     test_ocr_grouping(&mut ctx);
     test_validation(&mut ctx, &workspace);
+    test_paths_logger_and_models(&mut ctx, &workspace);
 
     let _ = fs::remove_dir_all(&workspace);
 
@@ -1164,6 +1199,98 @@ fn test_validation(ctx: &mut TestContext, workspace: &Path) {
     ctx.expect(
         pack_loader::load_voice_pack(&zero_root).is_err(),
         "length 为 0 的空签名被拒绝",
+    );
+}
+
+fn test_paths_logger_and_models(ctx: &mut TestContext, workspace: &Path) {
+    section("10. 启动目录、日志格式与可选 OCR 模型清单元数据");
+
+    let mac_bundle_exe = Path::new("/Applications/提瓦特伴音.app/Contents/MacOS/teyvat-dub");
+    ctx.equal(
+        app_paths::launch_dir_from_exe(mac_bundle_exe),
+        Some(PathBuf::from("/Applications")),
+        "macOS .app 包启动目录定位到 .app 所在父目录",
+    );
+
+    let bare_exe = Path::new("/tmp/teyvat-portable/teyvat-dub");
+    ctx.equal(
+        app_paths::launch_dir_from_exe(bare_exe),
+        Some(PathBuf::from("/tmp/teyvat-portable")),
+        "普通可执行文件启动目录定位到程序所在目录",
+    );
+
+    let date_str = logger::format_local_date(SystemTime::now());
+    ctx.expect(
+        date_str.len() == 10 && &date_str[4..5] == "-" && &date_str[7..8] == "-",
+        "日志本地日期格式符合 YYYY-MM-DD",
+    );
+    let ts_str = logger::format_local_timestamp(SystemTime::now());
+    ctx.expect(
+        ts_str.len() == 23 && &ts_str[10..11] == " " && &ts_str[19..20] == ".",
+        "日志本地时间戳格式符合 YYYY-MM-DD HH:MM:SS.mmm",
+    );
+
+    ctx.expect(ALL_MODELS.len() >= 4, "至少提供 4 个可选 OCR 模型选项");
+    for spec in ALL_MODELS {
+        ctx.expect(
+            !spec.name.is_empty() && !spec.summary.is_empty() && !spec.detail.is_empty(),
+            &format!("模型 {} 包含完整名称与中文说明", spec.id.as_str()),
+        );
+        if spec.id.is_external() {
+            ctx.expect(
+                spec.files.len() == 3,
+                &format!("外置模型 {} 定义 det/rec/dict 三个文件", spec.id.as_str()),
+            );
+            let all_valid = spec.files.iter().all(|f| {
+                f.url.starts_with("https://")
+                    && f.expected_bytes > 0
+                    && f.sha256.len() == 64
+                    && f.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            });
+            ctx.expect(
+                all_valid,
+                &format!("外置模型 {} 的下载源与 SHA-256 校验元数据合法", spec.id.as_str()),
+            );
+        }
+    }
+
+    let models_root = workspace.join("models");
+    let _ = fs::create_dir_all(&models_root);
+    ctx.expect(
+        ocr_engine::is_model_installed(&models_root, OcrModelId::SystemNative),
+        "系统原生 OCR 默认始终处于已安装状态",
+    );
+    ctx.expect(
+        !ocr_engine::is_model_installed(&models_root, OcrModelId::PpOcrV5Mobile),
+        "未下载的 PP-OCRv5 Mobile 正确识别为未安装",
+    );
+
+    // Simulate installed model files and verify config persistence round-trip.
+    let v5_dir = ocr_engine::model_dir(&models_root, OcrModelId::PpOcrV5Mobile);
+    let _ = fs::create_dir_all(&v5_dir);
+    let _ = fs::write(v5_dir.join("det.onnx"), b"stub");
+    let _ = fs::write(v5_dir.join("rec.onnx"), b"stub");
+    let _ = fs::write(v5_dir.join("dict.txt"), b"stub");
+    ctx.expect(
+        ocr_engine::is_model_installed(&models_root, OcrModelId::PpOcrV5Mobile),
+        "模型目录齐全时正确识别为已下载",
+    );
+    ocr_engine::save_selection(&models_root, OcrModelId::PpOcrV5Mobile);
+    ctx.equal(
+        ocr_engine::load_saved_selection(&models_root),
+        OcrModelId::PpOcrV5Mobile,
+        "已选模型持久化配置可正确恢复",
+    );
+
+    // Deleting model should clean directory and fallback config to SystemNative.
+    ctx.expect(
+        ocr_engine::delete_model(&models_root, OcrModelId::PpOcrV5Mobile).is_ok(),
+        "删除本地外置模型成功",
+    );
+    ctx.equal(
+        ocr_engine::load_saved_selection(&models_root),
+        OcrModelId::SystemNative,
+        "已选模型被删除后自动回退到系统原生 OCR",
     );
 }
 

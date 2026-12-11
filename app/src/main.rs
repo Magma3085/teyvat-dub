@@ -4,9 +4,12 @@
 )]
 
 mod app;
+mod app_paths;
 mod audio;
 mod cli;
 mod core;
+mod logger;
+mod ocr_engine;
 mod platform;
 
 fn main() {
@@ -25,12 +28,17 @@ fn main() {
         std::process::exit(code);
     }
 
+    logger::init();
+
     let Some(_instance_guard) = platform::acquire_single_instance() else {
+        logger::info("app", "检测到已有运行中的实例，当前进程退出。");
         return;
     };
 
     if let Err(err) = app::run_gui() {
+        logger::error("app", format!("启动图形界面失败：{err}"));
         eprintln!("启动图形界面失败：{err}");
         std::process::exit(1);
     }
+    logger::info("app", "图形界面正常退出。");
 }
